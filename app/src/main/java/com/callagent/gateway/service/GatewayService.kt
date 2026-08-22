@@ -167,6 +167,7 @@ class GatewayService : Service() {
         createNotificationChannel()
         registerNetworkCallback()
         RootShell.init()
+        thread(name = "stale-mixer-cleanup") { GsmCallManager.restoreStaleMixerState(this) }
         Log.i(TAG, "GatewayService created")
     }
 
@@ -234,7 +235,12 @@ class GatewayService : Service() {
 
         val prefs = getSharedPreferences("gateway", MODE_PRIVATE)
         val server = intent?.getStringExtra(EXTRA_SERVER) ?: prefs.getString("server", "sip.callagent.pro") ?: ""
-        val port = intent?.getIntExtra(EXTRA_PORT, 5060) ?: prefs.getInt("port", 5060)
+        val persistedPort = prefs.getInt("port", 5060)
+        val port = GatewayStartConfig.resolvePort(
+            hasExplicitPort = intent?.hasExtra(EXTRA_PORT) == true,
+            explicitPort = intent?.getIntExtra(EXTRA_PORT, persistedPort) ?: persistedPort,
+            persistedPort = persistedPort,
+        )
         val username = intent?.getStringExtra(EXTRA_USER) ?: prefs.getString("user", "") ?: ""
         val password = intent?.getStringExtra(EXTRA_PASS) ?: prefs.getString("pass", "") ?: ""
 
