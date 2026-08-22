@@ -83,6 +83,10 @@ data class DeviceProfile(
      *  -1 = use USAGE_MEDIA (default). */
     val playbackUsage: Int = -1,
 
+    /** Route a stereo USAGE_MEDIA track explicitly to Telephony Tx so
+     *  AudioPolicy selects AUDIO_OUTPUT_FLAG_INCALL_MUSIC. */
+    val preferIncallMusicUplink: Boolean = false,
+
     // ── Timing ──
 
     /** Delay (ms) after speaker route change before mixer setup. */
@@ -90,6 +94,24 @@ data class DeviceProfile(
 
     /** Delay (ms) for appops propagation on cold boot. */
     val appopsPropagationMs: Long,
+
+    val synchronousMixerSetup: Boolean = false,
+
+    val mixerStateControls: List<String> = emptyList(),
+
+    val mixerPreCallCmd: String = "",
+
+    val mixerFrameworkPlaybackCmd: String = "",
+
+    val captureTapEnableCmd: String = "",
+
+    val captureTapReadbackCmd: String = "",
+
+    val captureTapDisableCmd: String = "",
+
+    val directCapture: PcmCaptureConfig? = null,
+
+    val directPlayback: PcmPlaybackConfig? = null,
 ) {
     companion object {
         private const val TAG = "DeviceProfile"
@@ -196,6 +218,15 @@ data class DeviceProfile(
             return cmd.replace("tinymix", bin)
         }
 
+        private fun supportsMixerControls(controls: List<String>): Boolean {
+            val bin = tinymixBin
+            if (bin.isEmpty()) return false
+            val probes = controls.joinToString("; ") { "$bin '$it' >/dev/null 2>&1 || ok=0" }
+            return RootShell.execForOutput("ok=1; $probes; [ \"\$ok\" = 1 ] && echo SUPPORTED", timeoutMs = 5000)
+                .lineSequence()
+                .any { it.trim() == "SUPPORTED" }
+        }
+
         /** Auto-detect the device and return the appropriate profile. */
         fun detect(): DeviceProfile {
             val hw = Build.HARDWARE.lowercase()
@@ -203,26 +234,27 @@ data class DeviceProfile(
             val model = Build.MODEL.lowercase()
             Log.i(TAG, "Detecting device: hw=$hw board=$board model=${Build.MODEL} device=${Build.DEVICE}")
 
-            return when {
-                // Samsung Galaxy S4 Mini (MSM8930 / WCD9304)
-                board.contains("msm8930") || hw.contains("qcom") && model.contains("gt-i919") ->
-                    msm8930()
+            val multiMedia9CaptureEndpoint = if (
+                (hw.contains("qcom") || hw.contains("qualcomm")) &&
+                supportsMixerControls(QualcommMultiMedia9Profile.requiredControls)
+            ) {
+                PcmEndpointSelector.findCaptureEndpoint(
+                    RootShell.execForOutput("cat /proc/asound/pcm 2>/dev/null", timeoutMs = 3000),
+                    "MultiMedia9",
+                )
+            } else {
+                null
+            }
 
-                // Samsung Galaxy S10e Exynos (Exynos 9820)
-                board.contains("exynos9820") || hw.contains("exynos") && model.contains("sm-g970") ->
-                    exynos9820()
-
-                // Generic Qualcomm — try incall_music, skip WCD9304-specific controls
-                hw.contains("qcom") || hw.contains("qualcomm") ->
-                    genericQualcomm()
-
-                // Generic Samsung Exynos
-                hw.contains("exynos") || hw.contains("samsung") ->
-                    genericExynos()
-
-                // Unknown device — minimal mixer interaction
-                else -> generic()
-            }.also {
+            return DeviceProfileSelector.select(
+                hardware = hw,
+                board = board,
+                model = model,
+                multiMedia9CaptureEndpoint = multiMedia9CaptureEndpoint,
+            ).also {
+                multiMedia9CaptureEndpoint?.let { endpoint ->
+                    Log.i(TAG, "MultiMedia9 capture endpoint: ${endpoint.card}:${endpoint.device}")
+                }
                 Log.i(TAG, "Selected profile: ${it.name}")
             }
         }
