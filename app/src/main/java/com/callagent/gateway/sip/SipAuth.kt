@@ -1,6 +1,7 @@
 package com.callagent.gateway.sip
 
 import java.security.MessageDigest
+import java.util.UUID
 
 /**
  * SIP Digest Authentication (RFC 2617).
@@ -40,11 +41,22 @@ object SipAuth {
         uri: String,
         username: String,
         password: String,
-        params: AuthParams
+        params: AuthParams,
+        nonceCount: Int = 1,
+        cnonce: String = UUID.randomUUID().toString().replace("-", "").take(16),
     ): String {
         val ha1 = md5("$username:${params.realm}:$password")
         val ha2 = md5("$method:$uri")
-        val response = md5("$ha1:${params.nonce}:$ha2")
+        val qop = params.qop
+            ?.split(',')
+            ?.map { it.trim().lowercase() }
+            ?.firstOrNull { it == "auth" }
+        val nonceCountHex = "%08x".format(nonceCount)
+        val response = if (qop == null) {
+            md5("$ha1:${params.nonce}:$ha2")
+        } else {
+            md5("$ha1:${params.nonce}:$nonceCountHex:$cnonce:$qop:$ha2")
+        }
 
         return buildString {
             append("Authorization: Digest username=\"$username\", ")
@@ -53,6 +65,11 @@ object SipAuth {
             append("uri=\"$uri\", ")
             append("response=\"$response\", ")
             append("algorithm=MD5")
+            if (qop != null) {
+                append(", qop=$qop")
+                append(", nc=$nonceCountHex")
+                append(", cnonce=\"$cnonce\"")
+            }
             if (params.opaque != null) append(", opaque=\"${params.opaque}\"")
             append("\r\n")
         }
