@@ -4,8 +4,11 @@ import android.content.Context
 import android.os.Build
 import android.telecom.Call
 import android.util.Log
+import com.callagent.gateway.BuildConfig
 import com.callagent.gateway.RootShell
+import com.callagent.gateway.gsm.CallAudioSetupPolicy
 import com.callagent.gateway.gsm.GsmCallManager
+import com.callagent.gateway.rtp.PlaybackContentSource
 import com.callagent.gateway.rtp.RtpPacket
 import com.callagent.gateway.rtp.RtpSession
 import com.callagent.gateway.sip.SipCall
@@ -40,6 +43,15 @@ class CallOrchestrator(
     private val sipClient: SipClient
 ) : SipClient.Listener, GsmCallManager.Listener, SipCall.Listener {
 
+    private val buildExecutionMode = DiallerExecutionMode.select(
+        isDebug = BuildConfig.DEBUG,
+        wave1LocalToneEnabled = BuildConfig.WAVE1_LOCAL_TONE,
+        wave2SipAudioEnabled = BuildConfig.WAVE2_SIP_AUDIO,
+        diallerInitiated = false,
+    )
+    private val playbackContentSource = buildExecutionMode.playbackContentSource
+    private var activeDiallerPlan: DiallerActiveRtpPlan = DiallerActiveRtpPlan.StartNormalSipBridge
+    private var activeAudioSetupPolicy: CallAudioSetupPolicy = CallAudioSetupPolicy.Normal
     private var activeRtpSession: RtpSession? = null
     private var activeSipCall: SipCall? = null
     private var activeGsmCall: Call? = null
@@ -110,11 +122,29 @@ class CallOrchestrator(
             }
         }
         Log.i(TAG, "Dialler-initiated call to $number")
+        val executionMode = DiallerExecutionMode.select(
+            isDebug = BuildConfig.DEBUG,
+            wave1LocalToneEnabled = BuildConfig.WAVE1_LOCAL_TONE,
+            wave2SipAudioEnabled = BuildConfig.WAVE2_SIP_AUDIO,
+            diallerInitiated = true,
+        )
+        activeDiallerPlan = executionMode.diallerPlan
+        activeAudioSetupPolicy = executionMode.audioSetupPolicy
+        Log.w(
+            TAG,
+            "DIAGNOSTIC_MODE source=${executionMode.playbackContentSource.javaClass.simpleName} " +
+                "plan=${executionMode.diallerPlan.javaClass.simpleName} " +
+                "policy=${executionMode.audioSetupPolicy.javaClass.simpleName}",
+        )
         diallerInitiated = true
         lastStateChangeTime = System.currentTimeMillis()
         bridgeState = BridgeState.GSM_DIALING
         listener?.onStateChanged(bridgeState, "Dialing $number")
-        GsmCallManager.makeCall(context, number)
+        if (!GsmCallManager.makeCall(context, number, activeAudioSetupPolicy)) {
+            listener?.onError("Audio isolation failed — call not placed")
+            tearDown("Audio isolation failed")
+            return
+        }
 
         // Timeout: if GSM doesn't go active within 45s, tear down.
         // On cold boot, InCallService may not be bound, so call events
@@ -256,11 +286,37 @@ class CallOrchestrator(
             }
             BridgeState.GSM_DIALING -> {
                 if (diallerInitiated) {
-                    // DIALLER flow: GSM active → place SIP call to Asterisk (like inbound)
                     diallerInitiated = false
-                    bridgeState = BridgeState.GSM_ANSWERED
-                    listener?.onStateChanged(bridgeState, "GSM answered, calling Asterisk")
-                    Thread({ handleInboundFlow(call) }, "SIP-OutCall").start()
+                    if (activeDiallerPlan === DiallerActiveRtpPlan.StartWave1LoopbackTone) {
+                        bridgeState = BridgeState.BRIDGED
+                        listener?.onStateChanged(bridgeState, "Wave 1 local tone")
+                        Thread({
+                            val localPort = allocateRtpPort()
+                            Log.w(
+                                TAG,
+                                "WAVE1_LOOPBACK start local=$localPort remote=" +
+                                    "${Wave1LoopbackRtpEndpoint.remoteAddress}:" +
+                                    "${Wave1LoopbackRtpEndpoint.remotePort} " +
+                                    "payload=${Wave1LoopbackRtpEndpoint.payloadType}",
+                            )
+                            startRtp(
+                                localPort,
+                                Wave1LoopbackRtpEndpoint.remoteAddress,
+                                Wave1LoopbackRtpEndpoint.remotePort,
+                                Wave1LoopbackRtpEndpoint.payloadType,
+                            )
+                            if (bridgeState == BridgeState.IDLE || bridgeState == BridgeState.TEARING_DOWN) {
+                                Log.w(TAG, "Wave 1 torn down during RTP setup")
+                                return@Thread
+                            }
+                            Log.i(TAG, "Wave 1 loopback tone bridge started")
+                        }, "Wave1-RTP-Start").start()
+                    } else {
+                        // DIALLER flow: GSM active → place SIP call to Asterisk (like inbound)
+                        bridgeState = BridgeState.GSM_ANSWERED
+                        listener?.onStateChanged(bridgeState, "GSM answered, calling Asterisk")
+                        Thread({ handleInboundFlow(call) }, "SIP-OutCall").start()
+                    }
                 } else {
                     // SIP-initiated OUTBOUND flow: GSM destination answered → start audio bridge
                     bridgeState = BridgeState.BRIDGED
@@ -431,7 +487,11 @@ class CallOrchestrator(
         }
 
         // Dial via GSM SIM
-        GsmCallManager.makeCall(context, gsmDestination)
+        activeAudioSetupPolicy = buildExecutionMode.audioSetupPolicy
+        if (!GsmCallManager.makeCall(context, gsmDestination, activeAudioSetupPolicy)) {
+            listener?.onError("Audio isolation failed — call not placed")
+            tearDown("Audio isolation failed")
+        }
     }
 
     // ── RTP ─────────────────────────────────────────────
@@ -447,7 +507,18 @@ class CallOrchestrator(
         forceAllowRecordAudio()
 
         activeRtpSession?.stop()
-        val session = RtpSession(context, localPort, remoteAddr, remotePort, payloadType)
+        if (playbackContentSource === PlaybackContentSource.Wave1LocalTone) {
+            Log.w(TAG, "WAVE1_TONE explicitly enabled for this debug build")
+        }
+        val session = RtpSession(
+            context,
+            localPort,
+            remoteAddr,
+            remotePort,
+            payloadType,
+            playbackContentSource,
+            activeAudioSetupPolicy,
+        )
         session.listener = object : RtpSession.Listener {
             override fun onRtpStarted() {
                 Log.i(TAG, "RTP session started")
@@ -465,6 +536,9 @@ class CallOrchestrator(
             }
             override fun onRtpStats(stats: String) {
                 listener?.onRtpStats(stats)
+            }
+            override fun onWave1LocalToneComplete() {
+                tearDown("Wave 1 local tone complete")
             }
         }
         session.start()
@@ -508,6 +582,8 @@ class CallOrchestrator(
             activeGsmCall = null
             pendingRtpAddr = null
         } finally {
+            GsmCallManager.restorePreparedAudioIfIdle(context)
+            activeAudioSetupPolicy = CallAudioSetupPolicy.Normal
             bridgeState = BridgeState.IDLE
             lastStateChangeTime = System.currentTimeMillis()
             listener?.onStateChanged(BridgeState.IDLE, reason)
