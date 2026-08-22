@@ -11,7 +11,10 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.util.Log
 import com.callagent.gateway.DeviceProfile
+import com.callagent.gateway.PcmCaptureConfig
+import com.callagent.gateway.PcmPlaybackConfig
 import com.callagent.gateway.RootShell
+import com.callagent.gateway.gsm.CallAudioSetupPolicy
 import com.callagent.gateway.gsm.GsmCallManager
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -19,6 +22,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -45,12 +49,19 @@ class RtpSession(
     private val localPort: Int,
     private val remoteAddr: String,
     private val remotePort: Int,
-    private val payloadType: Int = RtpPacket.PT_PCMA
+    private val payloadType: Int = RtpPacket.PT_PCMA,
+    private val playbackContentSource: PlaybackContentSource = PlaybackContentSource.RtpDecoded,
+    private val audioSetupPolicy: CallAudioSetupPolicy = CallAudioSetupPolicy.Normal,
 ) {
     private val running = AtomicBoolean(false)
     private var socket: DatagramSocket? = null
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
+    private var directPcmCapture: DirectPcmCapture? = null
+    private var directPcmPlayback: DirectPcmPlayback? = null
+    @Volatile private var captureTapEnabled = false
+    private val captureLifecycleLock = Any()
+    private val delayedIncallMusicReady = CountDownLatch(1)
 
     // Codec
     private val g722Encoder = G722Codec()
@@ -93,6 +104,7 @@ class RtpSession(
     // only initializes at 8 kHz; G.722 decoding outputs 16 kHz PCM.
     private var captureRate = 8000
     private var playbackRate = 8000
+    private var playbackOutputChannels = 1
 
     // Audio session ID from AudioRecord (for logging/diagnostics)
     private var audioSessionId: Int = AudioManager.AUDIO_SESSION_ID_GENERATE
@@ -119,6 +131,7 @@ class RtpSession(
         fun onRtpError(error: String)
         fun onRtpTimeout() {}  // No RTP received for RTP_TIMEOUT_MS
         fun onRtpStats(stats: String) {}  // Periodic detailed stats
+        fun onWave1LocalToneComplete() {}
     }
 
     fun start() {
@@ -147,9 +160,8 @@ class RtpSession(
         // Send initial RTP keepalive to punch NAT pinhole before audio starts
         try {
             val remoteInet = InetAddress.getByName(remoteAddr)
-            val silence = RtpPacket(payloadType, 0, 0, txSsrc, ByteArray(160)).encode()
-            socket?.send(DatagramPacket(silence, silence.size, remoteInet, remotePort))
-            Log.i(TAG, "Sent NAT punch-through packet to $remoteAddr:$remotePort")
+            sendSilencePackets(500, remoteInet)
+            Log.i(TAG, "Sent NAT punch-through burst to $remoteAddr:$remotePort")
         } catch (e: Exception) {
             Log.w(TAG, "NAT punch-through failed: ${e.message}")
         }
@@ -180,47 +192,14 @@ class RtpSession(
             else -> 16000  // G.722
         }
 
-        // Try telephony capture sources, then mic sources.
-        // When using G.722 (wideband), prefer 16kHz capture to avoid upsampling
-        // artifacts.  HD Voice (AMR-WB/EVS) provides native 16kHz audio.
-        val configs = mutableListOf<SourceConfig>()
-
+        val directConfig = profile.directCapture
         val wideband = payloadType != RtpPacket.PT_PCMA && payloadType != RtpPacket.PT_PCMU
-
-        // VOICE_CALL (source 4): captures uplink+downlink mixed digitally.
-        // Best option on MSM8930 — if it initializes, it provides clean
-        // digital capture of the caller's voice.  Requires CAPTURE_AUDIO_OUTPUT.
-        if (wideband) {
-            // G.722: prefer 16kHz native capture — avoids upsampling artifacts
-            // in the 4-8kHz upper band that cause AI agent false interruptions.
-            configs.add(SourceConfig(MediaRecorder.AudioSource.VOICE_CALL, "VOICE_CALL@16k", 16000))
-            configs.add(SourceConfig(MediaRecorder.AudioSource.VOICE_CALL, "VOICE_CALL", 8000))
-        } else {
-            configs.add(SourceConfig(MediaRecorder.AudioSource.VOICE_CALL, "VOICE_CALL", 8000))
-        }
-        // Mic-based sources: in speaker mode, the physical mic picks up the
-        // caller's voice from the speaker.  This is acoustic coupling — not
-        // ideal but functional when digital capture sources fail.
-        // VOICE_RECOGNITION bypasses noise suppression that can mute call audio.
-        configs.add(SourceConfig(MediaRecorder.AudioSource.VOICE_RECOGNITION, "VOICE_RECOGNITION", 8000))
-        configs.add(SourceConfig(MediaRecorder.AudioSource.MIC, "MIC", 8000))
-        configs.add(SourceConfig(MediaRecorder.AudioSource.VOICE_COMMUNICATION, "VOICE_COMMUNICATION", 8000))
-        // VOICE_DOWNLINK (source 3): DEAD LAST — on MSM8930 it initializes
-        // successfully (STATE_INITIALIZED) but captures SILENCE because the
-        // Incall_Rec mixer controls don't exist on this SoC.  If it were
-        // earlier in the list, it would "win" over mic-based sources that
-        // actually work.  Kept only for devices where it genuinely works.
-        if (wideband) {
-            configs.add(SourceConfig(MediaRecorder.AudioSource.VOICE_DOWNLINK, "VOICE_DOWNLINK@16k", 16000))
-            configs.add(SourceConfig(MediaRecorder.AudioSource.VOICE_DOWNLINK, "VOICE_DOWNLINK", 8000))
-        } else {
-            configs.add(SourceConfig(MediaRecorder.AudioSource.VOICE_DOWNLINK, "VOICE_DOWNLINK", 8000))
-        }
+        val configs = if (directConfig == null) buildCaptureConfigs(wideband) else emptyList()
 
         var record: AudioRecord? = null
-        var usedSource = "none"
         var usedRate = 8000
 
+        if (directConfig == null) {
         // Retry loop: cold boot can cause OP_RECORD_AUDIO denial even
         // after appops set.  Android's PermissionController re-revokes
         // RECORD_AUDIO for background apps almost immediately.
@@ -255,7 +234,6 @@ class RtpSession(
                     )
                     if (rec.state == AudioRecord.STATE_INITIALIZED) {
                         record = rec
-                        usedSource = cfg.name
                         usedRate = cfg.rate
                         audioSourceName = cfg.name
                         currentSourceId = cfg.source
@@ -286,15 +264,16 @@ class RtpSession(
             // Diagnostic: check critical permissions and ABOX state
             logCaptureDiagnostics(record)
         }
+        } else {
+            captureRate = directConfig.rate
+            audioSourceName = "ALSA ${directConfig.card}:${directConfig.device}"
+        }
 
         // Minimum buffer for lowest latency.  incall_music injects
         // AudioTrack output digitally into the modem uplink — there is no
         // acoustic speaker→mic path, so deep-buffer headroom is unnecessary.
         // Writing silence when the jitter buffer is empty prevents underruns.
-        val minPlayBuf = AudioTrack.getMinBufferSize(
-            playbackRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
-        )
-        val playBufSize = minPlayBuf
+        val directPlaybackConfig = profile.directPlayback
 
         // Profile-controlled playback usage:
         // USAGE_MEDIA (default / MSM8930): Maps to STREAM_MUSIC.  Qualcomm's
@@ -312,40 +291,65 @@ class RtpSession(
         // earpiece but is NEVER injected into the modem uplink.
         // Using default (deep-buffer-playback → MultiMedia1) ensures the
         // Incall_Music Audio Mixer MultiMedia1 routes audio to the caller.
-        val usage = if (profile.playbackUsage >= 0) profile.playbackUsage
-                    else AudioAttributes.USAGE_MEDIA
-        val contentType = if (usage == AudioAttributes.USAGE_VOICE_COMMUNICATION)
-            AudioAttributes.CONTENT_TYPE_SPEECH else AudioAttributes.CONTENT_TYPE_MUSIC
-        playbackUsageName = when (usage) {
-            AudioAttributes.USAGE_MEDIA -> "MEDIA"
-            AudioAttributes.USAGE_VOICE_COMMUNICATION -> "VOICE_COMMUNICATION"
-            else -> "usage=$usage"
+        if (directPlaybackConfig == null) {
+            playbackOutputChannels = if (profile.preferIncallMusicUplink) 2 else 1
+            val channelMask = if (playbackOutputChannels == 2) {
+                AudioFormat.CHANNEL_OUT_STEREO
+            } else {
+                AudioFormat.CHANNEL_OUT_MONO
+            }
+            val minPlayBuf = AudioTrack.getMinBufferSize(
+                playbackRate, channelMask, AudioFormat.ENCODING_PCM_16BIT
+            )
+            val usage = if (profile.playbackUsage >= 0) profile.playbackUsage
+                        else AudioAttributes.USAGE_MEDIA
+            val contentType = if (usage == AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                AudioAttributes.CONTENT_TYPE_SPEECH else AudioAttributes.CONTENT_TYPE_MUSIC
+            playbackUsageName = when (usage) {
+                AudioAttributes.USAGE_MEDIA -> "MEDIA"
+                AudioAttributes.USAGE_VOICE_COMMUNICATION -> "VOICE_COMMUNICATION"
+                else -> "usage=$usage"
+            }
+            val createdTrack = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(usage)
+                        .setContentType(contentType)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(playbackRate)
+                        .setChannelMask(channelMask)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .build()
+                )
+                .setBufferSizeInBytes(minPlayBuf)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+            if (profile.preferIncallMusicUplink) {
+                val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                val telephonyTx = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                    .firstOrNull { it.type == TELEPHONY_TX_DEVICE_TYPE }
+                val accepted = telephonyTx != null && createdTrack.setPreferredDevice(telephonyTx)
+                playbackUsageName = "MEDIA->TELEPHONY_TX"
+                Log.i(
+                    TAG,
+                    "Incall music preferred device: found=${telephonyTx != null} " +
+                        "accepted=$accepted channels=$playbackOutputChannels rate=$playbackRate",
+                )
+            }
+            audioTrack = createdTrack
+        } else {
+            playbackUsageName = "ALSA ${directPlaybackConfig.card}:${directPlaybackConfig.device}"
         }
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(usage)
-                    .setContentType(contentType)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setSampleRate(playbackRate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .build()
-            )
-            .setBufferSizeInBytes(playBufSize)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-        audioTrack = track
 
         // No platform AEC — AudioTrack is on USAGE_MEDIA (different stream
         // from AudioRecord), so platform AEC can't reference it anyway.
         // For VOICE_DOWNLINK, AEC was over-canceling (capRMS dropped from 252 to ~5).
         // Echo cancellation is handled by Asterisk on the server side.
 
-        Log.i(TAG, "Audio init: playRate=$playbackRate playUsage=$playbackUsageName capture=${if (audioRecord != null) audioSourceName else "deferred"} profile=${profile.name}")
+        Log.i(TAG, "Audio init: playRate=$playbackRate playUsage=$playbackUsageName capture=$audioSourceName profile=${profile.name}")
         return true
     }
 
@@ -363,6 +367,21 @@ class RtpSession(
      * direction (GSM→SIP) takes longer to come up.
      */
     private fun captureInitAndLoop() {
+        profile.directCapture?.let { config ->
+            val defaultRemoteInet = try {
+                InetAddress.getByName(remoteAddr)
+            } catch (e: Exception) {
+                Log.e(TAG, "Direct capture remote address failed: ${e.message}")
+                return
+            }
+            val tapPlan = CaptureTapPlan.select(audioSetupPolicy.actions, profile)
+            if (tapPlan != null && !enableCaptureTapAfterRouteSettles(tapPlan)) {
+                while (running.get()) sendSilencePackets(5000, defaultRemoteInet)
+                return
+            }
+            directCaptureLoop(config, defaultRemoteInet)
+            return
+        }
         // Fast path: AudioRecord was already initialized in initAudio (warm boot)
         if (audioRecord != null) {
             if (captureLoop() || !running.get()) return
@@ -469,6 +488,11 @@ class RtpSession(
      *  sources already detected as silent. */
     private fun buildCaptureConfigs(wideband: Boolean): List<SourceConfig> {
         val configs = mutableListOf<SourceConfig>()
+        val downlink = if (wideband) listOf(
+            SourceConfig(MediaRecorder.AudioSource.VOICE_DOWNLINK, "VOICE_DOWNLINK@16k", 16000),
+            SourceConfig(MediaRecorder.AudioSource.VOICE_DOWNLINK, "VOICE_DOWNLINK", 8000),
+        ) else listOf(SourceConfig(MediaRecorder.AudioSource.VOICE_DOWNLINK, "VOICE_DOWNLINK", 8000))
+        if (profile.voiceDownlinkWorks) configs.addAll(downlink)
         if (wideband) {
             configs.add(SourceConfig(MediaRecorder.AudioSource.VOICE_CALL, "VOICE_CALL@16k", 16000))
             configs.add(SourceConfig(MediaRecorder.AudioSource.VOICE_CALL, "VOICE_CALL", 8000))
@@ -478,12 +502,7 @@ class RtpSession(
         configs.add(SourceConfig(MediaRecorder.AudioSource.VOICE_RECOGNITION, "VOICE_RECOGNITION", 8000))
         configs.add(SourceConfig(MediaRecorder.AudioSource.MIC, "MIC", 8000))
         configs.add(SourceConfig(MediaRecorder.AudioSource.VOICE_COMMUNICATION, "VOICE_COMMUNICATION", 8000))
-        if (wideband) {
-            configs.add(SourceConfig(MediaRecorder.AudioSource.VOICE_DOWNLINK, "VOICE_DOWNLINK@16k", 16000))
-            configs.add(SourceConfig(MediaRecorder.AudioSource.VOICE_DOWNLINK, "VOICE_DOWNLINK", 8000))
-        } else {
-            configs.add(SourceConfig(MediaRecorder.AudioSource.VOICE_DOWNLINK, "VOICE_DOWNLINK", 8000))
-        }
+        if (!profile.voiceDownlinkWorks) configs.addAll(downlink)
         return configs.filterNot { it.source in silentSourceIds }
     }
 
@@ -499,11 +518,7 @@ class RtpSession(
         val intervalMs = 20L  // one RTP frame = 20ms
         val end = System.currentTimeMillis() + durationMs
 
-        // Pre-encode silence for the negotiated codec (reused every frame)
-        val silencePayload = when (payloadType) {
-            RtpPacket.PT_PCMA -> ByteArray(160) { 0xD5.toByte() }  // A-law silence
-            else -> ByteArray(160)  // G.722: zeros → near-silence
-        }
+        val silencePayload = RtpSilencePayload.create(payloadType)
 
         while (System.currentTimeMillis() < end && running.get()) {
             try {
@@ -527,12 +542,22 @@ class RtpSession(
     fun stop() {
         if (!running.getAndSet(false)) return
         Log.i(TAG, "Stopping RTP session on port $localPort")
+        delayedIncallMusicReady.countDown()
 
         audioRecord?.let {
             try { it.stop() } catch (_: Exception) {}
             it.release()
         }
         audioRecord = null
+
+        synchronized(captureLifecycleLock) {
+            directPcmCapture?.close()
+            directPcmCapture = null
+            disableCaptureTapLocked()
+        }
+
+        directPcmPlayback?.close()
+        directPcmPlayback = null
 
         audioTrack?.let {
             try { it.stop() } catch (_: Exception) {}
@@ -605,6 +630,171 @@ class RtpSession(
     // CPU tracking: process CPU ticks at last sample for delta calculation
     private var lastCpuTicks = 0L
     private var lastCpuSampleMs = 0L
+
+    private fun enableCaptureTapAfterRouteSettles(plan: CaptureTapPlan): Boolean {
+        try {
+            Thread.sleep(plan.settleDelayMs)
+        } catch (_: InterruptedException) {
+            return false
+        }
+        if (!running.get()) return false
+
+        if (!delayedIncallMusicReady.await(3, TimeUnit.SECONDS) || !running.get()) {
+            Log.e(TAG, "CAPTURE_TAP route settle prerequisite not completed")
+            return false
+        }
+
+        synchronized(captureLifecycleLock) {
+            if (!running.get()) return false
+            val enable = DeviceProfile.resolveCmd(plan.enableCmd)
+            val readback = DeviceProfile.resolveCmd(plan.readbackCmd)
+            if (enable.isEmpty() || readback.isEmpty()) {
+                Log.e(TAG, "CAPTURE_TAP tinymix unavailable")
+                return false
+            }
+            val output = RootShell.execForOutput(
+                "$enable; enable_rc=\$?; echo ENABLE_EXIT=\$enable_rc; " +
+                    "$readback; readback_rc=\$?; echo READBACK_EXIT=\$readback_rc",
+                timeoutMs = 8000,
+            )
+            if (!CaptureTapReadback.isEnabled(output) || !running.get()) {
+                captureTapEnabled = true
+                disableCaptureTapLocked()
+                Log.e(TAG, "CAPTURE_TAP enable/readback failed: ${output.lineSequence().joinToString(" | ")}")
+                listener?.onRtpStats("Capture tap enable/readback failed")
+                return false
+            }
+            captureTapEnabled = true
+            Log.i(TAG, "CAPTURE_TAP enabled after ${plan.settleDelayMs}ms route settle")
+            listener?.onRtpStats("Capture tap enabled: VOC_REC_DL")
+            return true
+        }
+    }
+
+    private fun disableCaptureTapLocked() {
+        if (!captureTapEnabled) return
+        val plan = CaptureTapPlan.select(audioSetupPolicy.actions, profile) ?: return
+        val disable = DeviceProfile.resolveCmd(plan.disableCmd)
+        val readback = DeviceProfile.resolveCmd(plan.readbackCmd)
+        if (disable.isEmpty() || readback.isEmpty()) {
+            Log.e(TAG, "CAPTURE_TAP disable skipped: tinymix unavailable")
+            return
+        }
+        repeat(2) { attempt ->
+            val output = RootShell.execForOutput(
+                "$disable; disable_rc=\$?; echo DISABLE_EXIT=\$disable_rc; " +
+                    "$readback; readback_rc=\$?; echo READBACK_EXIT=\$readback_rc",
+                timeoutMs = 5000,
+            )
+            if (CaptureTapReadback.isDisabled(output)) {
+                captureTapEnabled = false
+                Log.i(TAG, "CAPTURE_TAP disabled after direct capture close attempt=${attempt + 1}")
+                return
+            }
+            Log.e(TAG, "CAPTURE_TAP disable verification failed attempt=${attempt + 1}: ${output.lineSequence().joinToString(" | ")}")
+        }
+        listener?.onRtpStats("Capture tap disable verification failed")
+    }
+
+    private fun directCaptureLoop(config: PcmCaptureConfig, defaultRemoteInet: InetAddress) {
+        val capture = DirectPcmCapture(context, config, localPort)
+        val started = try {
+            synchronized(captureLifecycleLock) {
+                if (!running.get()) {
+                    disableCaptureTapLocked()
+                    false
+                } else {
+                    directPcmCapture = capture
+                    capture.start()
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Direct PCM capture start exception: ${e.message}")
+            false
+        }
+        if (!started) {
+            Log.e(TAG, "Direct PCM capture failed to start for ${config.card}:${config.device}")
+            listener?.onRtpStats("Direct PCM capture failed: ${config.card}:${config.device}")
+            synchronized(captureLifecycleLock) {
+                capture.close()
+                if (directPcmCapture === capture) directPcmCapture = null
+                disableCaptureTapLocked()
+            }
+            while (running.get()) sendSilencePackets(5000, defaultRemoteInet)
+            return
+        }
+
+        listener?.onRtpStats("Capture: source=$audioSourceName rate=$captureRate gain=${captureGain}x profile=${profile.name}")
+        val frameBytes = config.rate / 50 * config.channels * 2
+        val pacer = RtpFramePacer()
+        try {
+            while (running.get()) {
+                val pcm = capture.readFrame(frameBytes) { running.get() } ?: break
+                rawCaptureRms = pcmRms(pcm)
+                if (rawCaptureRms < noiseGateThreshold) {
+                    java.util.Arrays.fill(pcm, 0.toByte())
+                    captureRms = 0
+                    noiseGatedFrames++
+                } else {
+                    applyCaptureGain(pcm)
+                    captureRms = pcmRms(pcm)
+                    forwardedFrames++
+                }
+                pacer.awaitNextFrame()
+                sendCapturedPcm(pcm, defaultRemoteInet)
+            }
+        } finally {
+            synchronized(captureLifecycleLock) {
+                capture.close()
+                if (directPcmCapture === capture) directPcmCapture = null
+                disableCaptureTapLocked()
+            }
+        }
+        if (DirectCaptureExitAction.select(running.get()) === DirectCaptureExitAction.KeepNatAlive) {
+            Log.w(TAG, "Direct PCM capture ended — keeping RTP/NAT alive with silence")
+            while (running.get()) sendSilencePackets(5000, defaultRemoteInet)
+        }
+    }
+
+    private fun applyCaptureGain(pcm: ByteArray) {
+        if (captureGain <= 1) return
+        for (i in 0 until pcm.size / 2) {
+            val lo = pcm[i * 2].toInt() and 0xFF
+            val hi = pcm[i * 2 + 1].toInt()
+            val sample = ((hi shl 8) or lo) * captureGain
+            val clamped = sample.coerceIn(-32768, 32767)
+            pcm[i * 2] = (clamped and 0xFF).toByte()
+            pcm[i * 2 + 1] = ((clamped shr 8) and 0xFF).toByte()
+        }
+    }
+
+    private fun sendCapturedPcm(pcm: ByteArray, defaultRemoteInet: InetAddress) {
+        val encoded = when (payloadType) {
+            RtpPacket.PT_G722 -> {
+                val pcm16k = if (captureRate == 8000) upsample8kTo16k(pcm) else pcm
+                g722Encoder.encode(pcm16k)
+            }
+            RtpPacket.PT_PCMA -> if (captureRate == 8000) PcmaCodec.encode8k(pcm) else PcmaCodec.encode(pcm)
+            else -> {
+                val pcm16k = if (captureRate == 8000) upsample8kTo16k(pcm) else pcm
+                g722Encoder.encode(pcm16k)
+            }
+        }
+        if (txPacketCount < 3) {
+            val hexHead = encoded.take(16).joinToString(" ") { "%02X".format(it) }
+            val pcmHex = pcm.take(32).joinToString(" ") { "%02X".format(it) }
+            Log.i(TAG, "TX#$txPacketCount: rawRMS=$rawCaptureRms capRMS=$captureRms pcm=[$pcmHex] enc=[$hexHead]")
+            if (txPacketCount == 0L) firstTxInfo = "capRMS=$captureRms enc=$hexHead"
+        }
+        val destAddr = latchedAddr ?: defaultRemoteInet
+        val destPort = if (latchedAddr != null) latchedPort else remotePort
+        val packet = RtpPacket(payloadType, txSequence, txTimestamp, txSsrc, encoded)
+        val data = packet.encode()
+        socket?.send(DatagramPacket(data, data.size, destAddr, destPort))
+        txSequence = (txSequence + 1) and 0xFFFF
+        txPacketCount++
+        txTimestamp += 160
+    }
 
     /**
      * Capture loop: read from AudioRecord, gate, encode, send via RTP.
@@ -717,17 +907,7 @@ class RtpSession(
                 }
 
                 if (shouldForward) {
-                    // Apply gain boost
-                    if (captureGain > 1) {
-                        for (i in 0 until read / 2) {
-                            val lo = pcmBuf[i * 2].toInt() and 0xFF
-                            val hi = pcmBuf[i * 2 + 1].toInt()
-                            val sample = ((hi shl 8) or lo) * captureGain
-                            val clamped = sample.coerceIn(-32768, 32767)
-                            pcmBuf[i * 2] = (clamped and 0xFF).toByte()
-                            pcmBuf[i * 2 + 1] = ((clamped shr 8) and 0xFF).toByte()
-                        }
-                    }
+                    applyCaptureGain(pcmBuf)
                     captureRms = pcmRms(pcmBuf)
                     forwardedFrames++
                 } else {
@@ -735,42 +915,7 @@ class RtpSession(
                     captureRms = 0
                 }
 
-                // Encode based on codec and capture sample rate.
-                // G.722 expects 16 kHz PCM; if capture is 8 kHz, upsample first.
-                val encoded = when (payloadType) {
-                    RtpPacket.PT_G722 -> {
-                        val pcm16k = if (captureRate == 8000) upsample8kTo16k(pcmBuf) else pcmBuf
-                        g722Encoder.encode(pcm16k)
-                    }
-                    RtpPacket.PT_PCMA -> {
-                        if (captureRate == 8000) PcmaCodec.encode8k(pcmBuf)
-                        else PcmaCodec.encode(pcmBuf)
-                    }
-                    else -> {
-                        val pcm16k = if (captureRate == 8000) upsample8kTo16k(pcmBuf) else pcmBuf
-                        g722Encoder.encode(pcm16k)
-                    }
-                }
-
-                // Log first 3 packets with raw PCM + encoded for debugging
-                if (txPacketCount < 3) {
-                    val hexHead = encoded.take(16).joinToString(" ") { "%02X".format(it) }
-                    // Raw PCM hex: first 32 bytes (16 samples) to confirm buffer content
-                    val pcmHex = pcmBuf.take(32).joinToString(" ") { "%02X".format(it) }
-                    Log.i(TAG, "TX#$txPacketCount: rawRMS=$rawCaptureRms capRMS=$captureRms pcm=[$pcmHex] enc=[$hexHead]")
-                    if (txPacketCount == 0L) firstTxInfo = "capRMS=$captureRms enc=$hexHead"
-                }
-
-                val destAddr = latchedAddr ?: defaultRemoteInet
-                val destPort = if (latchedAddr != null) latchedPort else remotePort
-
-                val packet = RtpPacket(payloadType, txSequence, txTimestamp, txSsrc, encoded)
-                val data = packet.encode()
-                socket?.send(DatagramPacket(data, data.size, destAddr, destPort))
-
-                txSequence = (txSequence + 1) and 0xFFFF
-                txPacketCount++
-                txTimestamp += 160 // 20ms at 8000Hz RTP clock
+                sendCapturedPcm(pcmBuf, defaultRemoteInet)
             } catch (e: Exception) {
                 if (running.get()) Log.e(TAG, "Capture error: ${e.message}")
             }
@@ -824,9 +969,15 @@ class RtpSession(
         // when screen is off, and re-toggle incall_music after speaker route
         // is fully settled (~1.5s after configureAudioBridge).
         try { Thread.sleep(3_000) } catch (_: InterruptedException) { return }
-        if (running.get()) {
-            reAssertAppOps()
-            reToggleIncallMusic()
+        try {
+            if (running.get()) {
+                reAssertAppOps()
+                if (directPcmPlayback?.usesFrameworkRoute() != true) {
+                    reToggleIncallMusic()
+                }
+            }
+        } finally {
+            delayedIncallMusicReady.countDown()
         }
 
         while (running.get()) {
@@ -882,29 +1033,54 @@ class RtpSession(
     // ── Playback: jitter buffer → decode → speaker → mic → GSM uplink ──
 
     private fun playbackLoop() {
-        val track = audioTrack ?: return
+        val track = audioTrack
+        val directConfig = profile.directPlayback
+        val directPlayback = directConfig?.let { DirectPcmPlayback(context, it, localPort) }
 
         // No prefill — the silence-frame loop below feeds the AudioTrack
         // continuously, preventing underruns.  Removing the old 20ms prefill
         // saves that much initial latency.
-        track.play()
-        Log.i(TAG, "Playback started (rate=$playbackRate usage=$playbackUsageName deepBuffer=true)")
+        if (directPlayback != null) {
+            if (profile.mixerFrameworkPlaybackCmd.isNotEmpty()) {
+                Log.i(TAG, "Framework proxy pre-enable before track creation")
+                enableFrameworkPlaybackViaMixer()
+            }
+            directPcmPlayback = directPlayback
+            if (!directPlayback.start()) {
+                Log.e(TAG, "Direct PCM playback failed to start for ${directConfig.card}:${directConfig.device}")
+                listener?.onRtpStats("Direct PCM playback failed: ${directConfig.card}:${directConfig.device}")
+                directPcmPlayback = null
+                return
+            }
+            Log.i(TAG, "Direct playback started (decodeRate=$playbackRate sink=$playbackUsageName)")
+        } else {
+            val audioTrack = track ?: return
+            audioTrack.play()
+            Log.i(TAG, "Playback started (rate=$playbackRate usage=$playbackUsageName deepBuffer=true)")
+        }
 
-        // CRITICAL: Set incall_music_enabled=true AFTER AudioTrack.play().
-        // The Qualcomm HAL starts the incall-music usecase only when there
-        // is an active STREAM_MUSIC output.  If set before AudioTrack exists,
-        // the HAL routes through deep-buffer-playback instead of incall-music,
-        // and the audio never reaches the voice TX (uplink).
-        enableIncallMusic()
-        // Set mixer controls via root — also handles Voice Tx Mute=0.
-        // No separate ensureVoiceTxOpen() call here: the mixer thread below
-        // already issues that command, and waiting for su -c was blocking
-        // the playback thread for ~100ms.
-        enableIncallMusicViaMixer()
+        if (directPlayback?.usesFrameworkRoute() != true) {
+            enableIncallMusic()
+            enableIncallMusicViaMixer()
+        } else {
+            Log.i(TAG, "Framework call uplink owns the telephony TX route")
+            enableFrameworkPlaybackViaMixer()
+            enableFrameworkHalParams()
+        }
+
+        if (playbackContentSource === PlaybackContentSource.Wave1LocalTone) {
+            if (directPlayback != null || track == null) {
+                Log.e(TAG, "WAVE1_TONE requires the framework AudioTrack path")
+                return
+            }
+            runWave1LocalTone(track)
+            return
+        }
 
         // Silence frame for when jitter buffer is empty — prevents underruns
         // that cause BUFFER TIMEOUT and AudioTrack disable/restart cycles.
-        val silenceFrame = ByteArray(playbackRate * 2 / 50) // 20ms of silence
+        val silenceFrame = ByteArray(playbackRate * 2 / 50) // 20ms of mono silence
+        val outputSilenceFrame = convertForPlayback(silenceFrame)
 
         // Track silence→speech transitions for fade-in.
         // Modem DSP AGC/DTX settles during silence; abrupt speech onset
@@ -926,7 +1102,8 @@ class RtpSession(
                 val encoded = jitterBuffer.poll(18, TimeUnit.MILLISECONDS)
                 if (encoded == null) {
                     // Write silence to keep AudioTrack fed and prevent underruns.
-                    track.write(silenceFrame, 0, silenceFrame.size)
+                    if (directPlayback != null) directPlayback.write(silenceFrame, playbackRate)
+                    else track?.write(outputSilenceFrame, 0, outputSilenceFrame.size)
                     playbackRms = 0
                     currentPlaybackActive = false
                     wasPlayingSilence = true
@@ -962,26 +1139,115 @@ class RtpSession(
                 // Software gain: boost PCM before writing to AudioTrack.
                 // This increases the digital level injected via incall_music
                 // without changing STREAM_MUSIC volume (which clips at >14%).
-                if (playbackGain > 1) {
-                    for (i in 0 until pcm.size / 2) {
-                        val lo = pcm[i * 2].toInt() and 0xFF
-                        val hi = pcm[i * 2 + 1].toInt()
-                        val sample = ((hi shl 8) or lo) * playbackGain
-                        val clamped = sample.coerceIn(-32768, 32767)
-                        pcm[i * 2] = (clamped and 0xFF).toByte()
-                        pcm[i * 2 + 1] = ((clamped shr 8) and 0xFF).toByte()
-                    }
-                }
+                applyPlaybackGainInPlace(pcm)
 
                 playbackRms = if (playbackGain > 1) pcmRms(pcm) else rawRms
-                track.write(pcm, 0, pcm.size)
+                if (directPlayback != null) directPlayback.write(pcm, playbackRate)
+                else {
+                    val outputPcm = convertForPlayback(pcm)
+                    track?.write(outputPcm, 0, outputPcm.size)
+                }
                 playbackFrames++
             } catch (e: InterruptedException) {
                 break
             } catch (e: Exception) {
-                if (running.get()) Log.e(TAG, "Playback error: ${e.message}")
+                if (running.get()) {
+                    val detail = directPlayback?.failureLog()?.takeIf(String::isNotEmpty)
+                    Log.e(TAG, "Playback error: ${e.message}${detail?.let { "; tinyplay=$it" } ?: ""}")
+                }
+                if (directPlayback != null) break
             }
         }
+        directPlayback?.close()
+        directPcmPlayback = null
+    }
+
+    private fun runWave1LocalTone(track: AudioTrack) {
+        val source = Wave1LocalToneSource()
+        val pacer = RtpFramePacer()
+        var frames = 0
+        var requestedBytes = 0L
+        var acceptedBytes = 0L
+        Log.w(
+            TAG,
+            "WAVE1_TONE start frequency=${Wave1LocalToneSource.FREQUENCY_HZ} " +
+                "rate=${Wave1LocalToneSource.SAMPLE_RATE} amplitude=${Wave1LocalToneSource.AMPLITUDE} " +
+                "frames=${Wave1LocalToneSource.TOTAL_FRAMES} usage=$playbackUsageName " +
+                "channels=$playbackOutputChannels profile=${profile.name}",
+        )
+        while (running.get()) {
+            val pcm = source.nextFrame() ?: break
+            applyPlaybackGainInPlace(pcm)
+            playbackRms = pcmRms(pcm)
+            currentPlaybackActive = true
+            val peak = pcmPeak(pcm)
+            val outputPcm = convertForPlayback(pcm)
+            pacer.awaitNextFrame()
+            val accepted = track.write(outputPcm, 0, outputPcm.size)
+            requestedBytes += outputPcm.size
+            if (accepted > 0) acceptedBytes += accepted
+            if (accepted != outputPcm.size) {
+                Log.e(
+                    TAG,
+                    "WAVE1_TONE write_failed frame=$frames requested=${outputPcm.size} accepted=$accepted " +
+                        "route=${track.routedDevice?.type ?: -1} head=${track.playbackHeadPosition} " +
+                        "underruns=${track.underrunCount}",
+                )
+                throw IllegalStateException("Wave 1 tone short write: $accepted/${outputPcm.size}")
+            }
+            frames++
+            playbackFrames++
+            if (frames % 50 == 0) {
+                Log.w(
+                    TAG,
+                    "WAVE1_TONE second=${frames / 50} frames=$frames requested=$requestedBytes " +
+                        "accepted=$acceptedBytes rms=$playbackRms peak=$peak " +
+                        "route=${track.routedDevice?.type ?: -1} head=${track.playbackHeadPosition} " +
+                        "underruns=${track.underrunCount}",
+                )
+            }
+        }
+        currentPlaybackActive = false
+        Log.w(
+            TAG,
+            "WAVE1_TONE complete frames=$frames requested=$requestedBytes accepted=$acceptedBytes " +
+                "head=${track.playbackHeadPosition} underruns=${track.underrunCount} " +
+                "route=${track.routedDevice?.type ?: -1}",
+        )
+        if (frames == Wave1LocalToneSource.TOTAL_FRAMES) {
+            listener?.onWave1LocalToneComplete()
+        }
+    }
+
+    private fun applyPlaybackGainInPlace(pcm: ByteArray) {
+        if (playbackGain <= 1) return
+        for (i in 0 until pcm.size / 2) {
+            val lo = pcm[i * 2].toInt() and 0xFF
+            val hi = pcm[i * 2 + 1].toInt()
+            val sample = ((hi shl 8) or lo) * playbackGain
+            val clamped = sample.coerceIn(-32768, 32767)
+            pcm[i * 2] = (clamped and 0xFF).toByte()
+            pcm[i * 2 + 1] = ((clamped shr 8) and 0xFF).toByte()
+        }
+    }
+
+    private fun convertForPlayback(monoPcm: ByteArray): ByteArray =
+        if (playbackOutputChannels == 1) monoPcm else PcmPlaybackConverter.convert(
+            monoPcm = monoPcm,
+            inputRate = playbackRate,
+            outputRate = playbackRate,
+            outputChannels = playbackOutputChannels,
+        )
+
+    private fun pcmPeak(pcm: ByteArray): Int {
+        var peak = 0
+        for (i in 0 until pcm.size / 2) {
+            val lo = pcm[i * 2].toInt() and 0xFF
+            val hi = pcm[i * 2 + 1].toInt()
+            val sample = (hi shl 8) or lo
+            peak = maxOf(peak, kotlin.math.abs(sample))
+        }
+        return peak
     }
 
     /**
@@ -1110,7 +1376,7 @@ class RtpSession(
                     it.setParameters("incall_music=1")
                 }
 
-                GsmCallManager.enforceVolumes(it)
+                GsmCallManager.applyPlaybackVolumes(it, audioSetupPolicy)
 
                 val msg = "incall_music: param=${param.ifEmpty { "NONE" }}, mode=${it.mode}" +
                     if (param.isNotEmpty() && profile.name.contains("Exynos")) " +g_call_path +abox_incall_music +incall_music=1" else ""
@@ -1124,6 +1390,39 @@ class RtpSession(
     }
 
     /**
+     * 2.8.88: Samsung's vendor HAL may key the voice-session TX source switch
+     * off incall_music_enabled even when the framework CALL_ASSISTANT ->
+     * TELEPHONY_TX track is the PCM source.  The legacy path sets this param;
+     * framework mode deliberately skipped it until now, and every framework
+     * test was silent at the destination.  This is the one untested
+     * combination: framework track playing + incall_music_enabled=true.
+     * Set false->true AFTER the framework track is playing (the HAL requires
+     * an active output) and log for per-run evidence.  Teardown is handled by
+     * GsmCallManager.restoreAudio() which sets the param back to false.
+     */
+    private fun enableFrameworkHalParams() {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            am?.let {
+                val param = profile.incallMusicParam
+                if (param.isEmpty()) {
+                    Log.i(TAG, "Framework HAL params: no incallMusicParam configured, skipping")
+                    return
+                }
+                it.setParameters("${param}=false")
+                Thread.sleep(50)
+                it.setParameters("${param}=true")
+                val msg = "Framework HAL params: ${param}=true, mode=${it.mode}"
+                Log.i(TAG, msg)
+                listener?.onRtpStats(msg)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Framework HAL params failed: ${e.message}")
+            listener?.onRtpStats("Framework HAL params FAILED: ${e.message}")
+        }
+    }
+
+    /**
      * Fallback: use root (Magisk) to set incall_music mixer controls
      * directly via tinymix.  Device-specific commands from the profile.
      *
@@ -1131,6 +1430,10 @@ class RtpSession(
      * discovered full path via [DeviceProfile.resolveCmd].
      */
     private fun enableIncallMusicViaMixer() {
+        if (!audioSetupPolicy.actions.runIncallMusicMixer) {
+            Log.w(TAG, "WAVE2_AUDIO incall-music mixer skipped")
+            return
+        }
         val mixerCmd = profile.mixerIncallMusicCmd
         if (mixerCmd.isEmpty()) {
             Log.i(TAG, "Mixer: no incall_music commands for ${profile.name}")
@@ -1151,7 +1454,8 @@ class RtpSession(
                     "echo 'NSRC1B:'; $bin 'ABOX NSRC1 Bridge' 2>&1; " +
                     "echo 'NSRC1:'; $bin 'ABOX NSRC1' 2>&1; " +
                     "echo 'NSRC0:'; $bin 'ABOX NSRC0' 2>&1; " +
-                    "echo 'SPUS0:'; $bin 'ABOX SPUS OUT0' 2>&1"
+                    "echo 'SPUS0:'; $bin 'ABOX SPUS OUT0' 2>&1; " +
+                    DeviceProfile.resolveCmd(profile.mixerDiagGrep)
                 val output = RootShell.execForOutput(cmd, timeoutMs = 8000)
                 val msg = "Mixer incall_music: $output"
                 Log.i(TAG, msg)
@@ -1161,6 +1465,49 @@ class RtpSession(
                 listener?.onRtpStats("Mixer incall_music FAILED: ${e.message}")
             }
         }, "RTP-Mixer").start()
+    }
+
+    private fun enableFrameworkPlaybackViaMixer() {
+        val mixerCmd = profile.mixerFrameworkPlaybackCmd
+        if (mixerCmd.isEmpty()) return
+        val resolvedMixerCmd = DeviceProfile.resolveCmd(mixerCmd)
+        if (resolvedMixerCmd.isEmpty()) {
+            val msg = "Mixer: tinymix not found — cannot connect framework proxy TX"
+            Log.e(TAG, msg)
+            listener?.onRtpStats(msg)
+            return
+        }
+        try {
+            val bin = DeviceProfile.tinymixBin
+            val output = RootShell.execForOutput(
+                "$resolvedMixerCmd; " +
+                    "$bin 'VoiceMMode1_Tx Mixer PROXY_TX_MMode1' 2>&1; " +
+                    "$bin 'VoiceMMode1_Tx Mixer AFE_PCM_TX_MMode1' 2>&1; " +
+                    "$bin 'AFE_PCM_RX_Voice Mixer VoiceMMode1' 2>&1; " +
+                    "$bin 'VoiceMMode1_Tx Mixer TX_CDC_DMA_TX_3_MMode1' 2>&1; " +
+                    frameworkAudioStateCommand(),
+                timeoutMs = 5000,
+            )
+            val msg = "Mixer framework proxy TX: $output"
+            Log.i(TAG, msg)
+            listener?.onRtpStats(msg)
+        } catch (error: Exception) {
+            Log.e(TAG, "Mixer framework proxy TX failed: ${error.message}")
+            listener?.onRtpStats("Mixer framework proxy TX FAILED: ${error.message}")
+        }
+    }
+
+    private fun frameworkAudioStateCommand(): String {
+        val audioState =
+            "dumpsys audio 2>/dev/null | " +
+                "sed -n '/Audio mode:/,/Audio routes:/p;/Events log: phone state/,\$p' | " +
+                "grep -E 'Requested mode|Actual mode|Mode:|Pid:|Uid:|Package:|Playback active|Recording active|setMode' | " +
+                "tail -30 2>/dev/null"
+        val asound =
+            "grep -E '0[0-9]-([0-9]+): .*: (playback|capture)' /proc/asound/pcm 2>/dev/null | " +
+                "grep -E 'MultiMedia9|SLIM|Proxy|Voice' | head -20 2>/dev/null"
+        return "echo '=== audio-mode ==='; $audioState; " +
+            "echo '=== voice-pcm ==='; $asound"
     }
 
     /**
@@ -1234,7 +1581,7 @@ class RtpSession(
                 it.setParameters("${param}=false")
                 Thread.sleep(50)
                 it.setParameters("${param}=true")
-                GsmCallManager.enforceVolumes(it)
+                GsmCallManager.applyPlaybackVolumes(it, audioSetupPolicy)
                 Log.i(TAG, "${param} re-toggled (3s safety), mode=${it.mode}")
             }
         } catch (e: Exception) {
@@ -1459,6 +1806,7 @@ class RtpSession(
 
     companion object {
         private const val TAG = "RtpSession"
+        private const val TELEPHONY_TX_DEVICE_TYPE = 18
     }
 }
 
@@ -1489,11 +1837,10 @@ object PcmaCodec {
     fun encodeSample(pcm: Short): Byte {
         var sample = pcm.toInt()
         val sign = (sample shr 8) and 0x80
-        if (sign != 0) sample = -sample
+        if (sign != 0) sample = -sample - 1
         if (sample > 32635) sample = 32635
 
-        val exponent = if (sample >= 256) ALAW_ENCODE_TABLE[(sample shr 8) and 0x7F]
-        else ALAW_ENCODE_TABLE[(sample shr 4) and 0x1F].let { if (sample < 16) 0 else it }
+        val exponent = if (sample >= 256) ALAW_ENCODE_TABLE[(sample shr 8) and 0x7F] else 0
 
         val mantissa = if (exponent > 0) (sample shr (exponent + 3)) and 0x0F else (sample shr 4) and 0x0F
         val encoded = (sign or (exponent shl 4) or mantissa) xor 0xD5
