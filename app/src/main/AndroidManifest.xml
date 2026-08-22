@@ -18,6 +18,8 @@
     <!-- System permission: enables AudioRecord(VOICE_CALL) on rooted device -->
     <uses-permission android:name="android.permission.CAPTURE_AUDIO_OUTPUT"
         tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.CALL_AUDIO_INTERCEPTION"
+        tools:ignore="ProtectedPermissions" />
 
     <!-- Phone / GSM call control -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
@@ -109,6 +111,15 @@
             android:name=".service.GatewayService"
             android:foregroundServiceType="phoneCall|microphone"
             android:exported="false" />
+
+        <service
+            android:name=".gsm.GatewayCallStreamingService"
+            android:exported="true"
+            android:permission="android.permission.BIND_CALL_STREAMING_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.CallStreamingService" />
+            </intent-filter>
+        </service>
 
         <!-- Auto-start on boot -->
         <receiver
