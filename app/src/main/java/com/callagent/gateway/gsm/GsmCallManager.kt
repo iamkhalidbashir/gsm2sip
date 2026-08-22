@@ -1,12 +1,13 @@
 package com.callagent.gateway.gsm
 
 import android.content.Context
-import android.content.Intent
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Bundle
 import android.telecom.Call
 import android.telecom.CallAudioState
 import android.telecom.InCallService
+import android.telecom.TelecomManager
 import android.util.Log
 import com.callagent.gateway.DeviceProfile
 import com.callagent.gateway.RootShell
@@ -38,6 +39,9 @@ object GsmCallManager {
     @Volatile var inCallService: InCallService? = null; private set
 
     @Volatile var listener: Listener? = null
+    private var mixerSnapshot: List<MixerControlState> = emptyList()
+    private var mixerRestorePending = false
+    private var activeAudioSetupPolicy: CallAudioSetupPolicy = CallAudioSetupPolicy.Normal
 
     /** Optional callback for routing important audio diagnostics to the
      *  app log viewer (Settings tab).  Set by GatewayService. */
@@ -72,6 +76,11 @@ object GsmCallManager {
         when (call.state) {
             Call.STATE_RINGING -> {
                 Log.i(TAG, "Incoming GSM call from $number")
+                if (!preparePreCallAudio(service)) {
+                    appLog("Incoming call rejected: pre-call audio isolation failed")
+                    call.reject(false, "")
+                    return
+                }
                 // Silence the ringtone immediately — this is a gateway device,
                 // not a user-facing phone.  The call will be auto-answered
                 // once the SIP leg is established.
@@ -114,6 +123,12 @@ object GsmCallManager {
                 // the orchestrator never learns about the incoming call.
                 val number = call.details?.handle?.schemeSpecificPart ?: "unknown"
                 Log.i(TAG, "GSM call ringing: $number (via state change)")
+                val service = inCallService
+                if (service == null || !preparePreCallAudio(service)) {
+                    appLog("Incoming call rejected: pre-call audio isolation failed")
+                    call.reject(false, "")
+                    return
+                }
                 listener?.onIncomingGsmCall(call, number)
             }
             Call.STATE_ACTIVE -> {
@@ -123,6 +138,7 @@ object GsmCallManager {
             }
             Call.STATE_DISCONNECTED -> {
                 Log.i(TAG, "GSM call disconnected")
+                restoreAudio()
                 listener?.onGsmCallEnded(call)
                 if (activeCall == call) {
                     activeCall = null
@@ -137,6 +153,11 @@ object GsmCallManager {
     /** Answer a ringing GSM call */
     fun answerCall(call: Call? = activeCall) {
         call?.let {
+            val service = inCallService
+            if (service == null || !preparePreCallAudio(service)) {
+                appLog("Answer aborted: pre-call audio isolation failed")
+                return
+            }
             Log.i(TAG, "Answering GSM call")
             it.answer(it.details.videoState)
         }
@@ -159,11 +180,28 @@ object GsmCallManager {
     }
 
     /** Place outgoing GSM call via the SIM */
-    fun makeCall(context: Context, destination: String) {
+    fun makeCall(
+        context: Context,
+        destination: String,
+        audioSetupPolicy: CallAudioSetupPolicy = CallAudioSetupPolicy.Normal,
+    ): Boolean {
         Log.i(TAG, "Making GSM call to $destination")
-        val intent = Intent(Intent.ACTION_CALL, Uri.parse("tel:$destination"))
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
+        activeAudioSetupPolicy = audioSetupPolicy
+        if (!preparePreCallAudio(context)) {
+            appLog("Dial aborted: pre-call audio isolation failed")
+            activeAudioSetupPolicy = CallAudioSetupPolicy.Normal
+            return false
+        }
+        return try {
+            context.getSystemService(TelecomManager::class.java)
+                .placeCall(Uri.parse("tel:$destination"), Bundle())
+            true
+        } catch (e: Exception) {
+            appLog("Dial failed: ${e.message}")
+            batchMixerRestore(context)
+            activeAudioSetupPolicy = CallAudioSetupPolicy.Normal
+            false
+        }
     }
 
     /** Music volume percent — from device profile. */
@@ -197,8 +235,9 @@ object GsmCallManager {
     /** Configure audio for GSM↔SIP bridge using the active device profile. */
     private fun configureAudioBridge() {
         try {
-            // Run ABOX/ALSA discovery on first call for diagnostics
-            runMixerDiscovery()
+            val policy = activeAudioSetupPolicy
+            val actions = policy.actions
+            if (actions.runMixerDiscovery) runMixerDiscovery()
 
             inCallService?.let { service ->
                 val audioManager = service.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -208,7 +247,7 @@ object GsmCallManager {
                 // AFTER the AudioRecord is running.  Setting them before capture
                 // kills VOICE_CALL capture (confirmed v2.8.33).
 
-                if (profile.requireSpeakerMode) {
+                if (actions.forceSpeakerRoute && profile.requireSpeakerMode) {
                     service.setAudioRoute(CallAudioState.ROUTE_SPEAKER)
                 }
 
@@ -220,16 +259,21 @@ object GsmCallManager {
                     // MSM8930: mic muting is handled at ALSA level (DEC MUX=ZERO,
                     // MICBIAS=0) in mixerSetupCmd — no need for API-level mute.
                     am.isMicrophoneMute = false
-                    enforceVolumes(am)
+                    applyPlaybackVolumes(am, policy)
 
-                    // Delay mixer/volume setup until speaker route change settles.
-                    Thread({
-                        try {
-                            Thread.sleep(profile.routeChangeDelayMs)
-                            enforceVolumes(am)
-                            batchMixerSetup()
-                        } catch (_: Exception) {}
-                    }, "VolEnforce").start()
+                    if (actions.runActiveMixer) {
+                        val setupMixer = {
+                            try {
+                                Thread.sleep(profile.routeChangeDelayMs)
+                                applyPlaybackVolumes(am, policy)
+                                batchMixerSetup()
+                            } catch (_: Exception) {}
+                        }
+                        if (profile.synchronousMixerSetup) setupMixer()
+                        else Thread(setupMixer, "VolEnforce").start()
+                    } else {
+                        Log.w(TAG, "WAVE2_AUDIO active setup skipped: discovery,mixer,speaker,voice-volume")
+                    }
 
                     // Samsung Exynos re-route dance REMOVED (v2.8.39):
                     // v2.8.38 tried earpiece→speaker re-route at t=3s to force HAL
@@ -242,7 +286,7 @@ object GsmCallManager {
                     // The re-route served no purpose and broke speaker mode.
 
                     val tinymixStatus = if (DeviceProfile.tinymixBin.isNotEmpty()) "available" else "NOT FOUND"
-                    val route = if (profile.requireSpeakerMode) "speaker" else "earpiece"
+                    val route = if (actions.forceSpeakerRoute && profile.requireSpeakerMode) "speaker" else "earpiece"
                     appLog("Audio bridge: $route, mode=${am.mode}, tinymix=$tinymixStatus, profile=${profile.name}")
                 }
             }
@@ -254,7 +298,18 @@ object GsmCallManager {
     /** Set audio stream volumes for the GSM↔SIP bridge.
      *  Called multiple times: immediately, after delayed route change,
      *  and from RtpSession as a secondary safeguard. */
-    fun enforceVolumes(am: AudioManager) {
+    fun applyPlaybackVolumes(
+        am: AudioManager,
+        policy: CallAudioSetupPolicy = CallAudioSetupPolicy.Normal,
+    ) {
+        if (!policy.actions.setVoiceStreamVolume) {
+            val maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, maxMusic, 0)
+            val actualVoice = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+            val actualMusic = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            appLog("WAVE2_AUDIO volume: voice=unchanged($actualVoice), music=$actualMusic/$maxMusic")
+            return
+        }
         // Clear any stale ADJUST_MUTE flag from a previous call.
         // CRITICAL: Do NOT use ADJUST_MUTE on STREAM_VOICE_CALL — on
         // MSM8930 it kills the incall_music injection path, preventing
@@ -290,6 +345,7 @@ object GsmCallManager {
     }
 
     /** Restore audio state when call ends */
+    @Synchronized
     private fun restoreAudio() {
         try {
             // Single su call to restore all mixer controls
@@ -319,6 +375,8 @@ object GsmCallManager {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to restore audio: ${e.message}")
+        } finally {
+            activeAudioSetupPolicy = CallAudioSetupPolicy.Normal
         }
     }
 
@@ -341,6 +399,12 @@ object GsmCallManager {
         }
         try {
             val bin = DeviceProfile.tinymixBin
+            val context = inCallService
+            if (context == null || !captureMixerState(bin, context)) {
+                appLog("Mixer setup aborted: exact pre-call state was not captured")
+                return
+            }
+            mixerRestorePending = true
             // Step 1: Readback BEFORE — see what HAL set during call setup
             val before = RootShell.execForOutput(buildString {
                 append("echo 'NSRC0B:'; $bin 'ABOX NSRC0 Bridge' 2>&1; ")
@@ -366,29 +430,131 @@ object GsmCallManager {
                 append("echo 'SPUS0:'; $bin 'ABOX SPUS OUT0' 2>&1")
             }, timeoutMs = 10000)
             appLog("Mixer AFTER: $readback")
+
+            val profileReadbackCmd = DeviceProfile.resolveCmd(profile.mixerDiagGrep)
+            if (profileReadbackCmd.isNotEmpty()) {
+                val profileReadback = RootShell.execForOutput(profileReadbackCmd, timeoutMs = 10000)
+                appLog("Mixer PROFILE AFTER: $profileReadback")
+            }
         } catch (e: Exception) {
             appLog("Mixer setup FAILED: ${e.message}")
         }
     }
 
     /** Restore mixer state when call ends using the device profile. */
-    fun batchMixerRestore() {
-        if (profile.mixerRestoreCmd.isEmpty()) {
+    fun batchMixerRestore(context: Context? = inCallService) {
+        if (mixerSnapshot.isEmpty() && context != null) {
+            mixerSnapshot = loadPersistedMixerState(context)
+        }
+        if (!mixerRestorePending && mixerSnapshot.isEmpty()) return
+        if (profile.mixerRestoreCmd.isEmpty() && mixerSnapshot.isEmpty()) {
             Log.i(TAG, "batchMixerRestore: no mixer commands for ${profile.name}")
             return
         }
-        val resolvedRestore = DeviceProfile.resolveCmd(profile.mixerRestoreCmd)
+        val resolvedRestore = if (mixerSnapshot.isNotEmpty()) {
+            MixerSnapshotCodec.restoreCommand(DeviceProfile.tinymixBin, mixerSnapshot)
+        } else {
+            DeviceProfile.resolveCmd(profile.mixerRestoreCmd)
+        }
         if (resolvedRestore.isEmpty()) {
             Log.i(TAG, "batchMixerRestore: tinymix not found, skipping")
             return
         }
-        try {
-            RootShell.exec(resolvedRestore)
+        val exitCode = RootShell.exec(resolvedRestore)
+        if (exitCode == 0) {
+            mixerSnapshot = emptyList()
+            mixerRestorePending = false
+            if (context != null && !clearPersistedMixerState(context)) {
+                appLog("Mixer restored, but persisted snapshot cleanup failed")
+            }
             appLog("Mixer restored")
-        } catch (e: Exception) {
-            appLog("Mixer restore FAILED: ${e.message}")
+        } else {
+            appLog("Mixer restore FAILED: exit=$exitCode")
         }
     }
+
+    @Synchronized
+    private fun preparePreCallAudio(context: Context): Boolean {
+        if (!activeAudioSetupPolicy.actions.runPreCallMixer) {
+            Log.w(TAG, "WAVE2_AUDIO pre-call mixer skipped")
+            return true
+        }
+        val command = profile.mixerPreCallCmd
+        if (command.isEmpty()) return true
+        val resolved = DeviceProfile.resolveCmd(command)
+        if (resolved.isEmpty()) return false
+        val bin = DeviceProfile.tinymixBin
+        if (!captureMixerState(bin, context)) return false
+        mixerRestorePending = true
+        val exitCode = RootShell.exec(resolved, timeoutMs = 8000)
+        if (exitCode != 0) {
+            appLog("Pre-call audio isolation FAILED: exit=$exitCode")
+            batchMixerRestore(context)
+            return false
+        }
+        appLog("Pre-call audio isolated")
+        return true
+    }
+
+    private fun captureMixerState(bin: String, context: Context): Boolean {
+        val controls = profile.mixerStateControls
+        if (controls.isEmpty() || mixerSnapshot.isNotEmpty()) return true
+        loadPersistedMixerState(context).takeIf(List<MixerControlState>::isNotEmpty)?.let {
+            mixerSnapshot = it
+            return true
+        }
+        val output = RootShell.execForOutput(
+            controls.joinToString("; ") { "$bin '$it' 2>/dev/null" },
+            timeoutMs = 8000,
+        )
+        val snapshot = MixerSnapshotCodec.parse(output, controls)
+        if (snapshot.size == controls.size) {
+            if (!persistMixerState(context, snapshot)) {
+                appLog("Mixer snapshot persistence failed")
+                return false
+            }
+            mixerSnapshot = snapshot
+            appLog("Mixer snapshot captured: ${snapshot.size} controls")
+            return true
+        } else {
+            appLog("Mixer snapshot incomplete: ${snapshot.size}/${controls.size}")
+            return false
+        }
+    }
+
+    fun restoreStaleMixerState(context: Context) {
+        if (activeCall != null) return
+        mixerSnapshot = loadPersistedMixerState(context)
+        if (mixerSnapshot.isEmpty()) return
+        mixerRestorePending = true
+        batchMixerRestore(context)
+    }
+
+    fun restorePreparedAudioIfIdle(context: Context) {
+        if (activeCall == null) {
+            batchMixerRestore(context)
+            activeAudioSetupPolicy = CallAudioSetupPolicy.Normal
+        }
+    }
+
+    private fun persistMixerState(context: Context, snapshot: List<MixerControlState>): Boolean =
+        context.getSharedPreferences(MIXER_STATE_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(MIXER_STATE_KEY, MixerSnapshotCodec.serialize(snapshot))
+            .commit()
+
+    private fun loadPersistedMixerState(context: Context): List<MixerControlState> {
+        val serialized = context.getSharedPreferences(MIXER_STATE_PREFS, Context.MODE_PRIVATE)
+            .getString(MIXER_STATE_KEY, null)
+            ?: return emptyList()
+        return MixerSnapshotCodec.deserialize(serialized)
+    }
+
+    private fun clearPersistedMixerState(context: Context): Boolean =
+        context.getSharedPreferences(MIXER_STATE_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(MIXER_STATE_KEY)
+            .commit()
 
     /** Check if a GSM call is currently active */
     val isCallActive: Boolean
@@ -397,4 +563,7 @@ object GsmCallManager {
     /** Get current call number */
     val currentNumber: String?
         get() = activeCall?.details?.handle?.schemeSpecificPart
+
+    private const val MIXER_STATE_PREFS = "mixer_state"
+    private const val MIXER_STATE_KEY = "pending_snapshot"
 }
