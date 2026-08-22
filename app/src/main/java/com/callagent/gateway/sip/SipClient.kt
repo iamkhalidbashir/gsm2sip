@@ -366,9 +366,9 @@ class SipClient(
         call.localRtpPort = localRtpPort
         call.outboundCallerIdNumber = callerIdNumber
         call.outboundCallerIdName = callerIdName
-        val fromUser = callerIdNumber ?: username
-        val fromDisplay = if (callerIdName != null) "\"$callerIdName\" " else ""
-        call.fromHeader = "$fromDisplay<sip:$fromUser@$serverDomain>;tag=${call.localTag}"
+        val displayName = callerIdName ?: callerIdNumber
+        val fromDisplay = if (displayName != null) "\"$displayName\" " else ""
+        call.fromHeader = "$fromDisplay<sip:$username@$serverDomain>;tag=${call.localTag}"
         call.toHeader = "<sip:$targetExtension@$serverDomain>"
 
         val targetUri = "sip:$targetExtension@$serverDomain"

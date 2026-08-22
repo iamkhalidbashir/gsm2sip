@@ -234,8 +234,9 @@ object SipBuilder {
         callerIdName: String? = null,
         auth: String? = null
     ): String {
-        val fromDisplay = if (callerIdName != null) "\"$callerIdName\" " else ""
-        val fromUser = callerIdNumber ?: username
+        val displayName = callerIdName ?: callerIdNumber
+        val fromDisplay = if (displayName != null) "\"$displayName\" " else ""
+        val fromUser = username
         val sdp = buildSdp(localIp, localRtpPort)
         return buildString {
             append("INVITE $targetUri SIP/2.0\r\n")
