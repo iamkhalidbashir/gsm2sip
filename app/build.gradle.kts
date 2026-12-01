@@ -28,8 +28,8 @@ android {
         applicationId = "com.callagent.gateway"
         minSdk = 26
         targetSdk = 34
-        versionCode = 381
-        versionName = "2.9.3-multimedia9"
+        versionCode = 382
+        versionName = "2.10.0-multimedia9"
         ndk {
             abiFilters += "arm64-v8a"
         }
