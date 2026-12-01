@@ -27,7 +27,8 @@ enum class GatewayConnectionState {
 
     /**
      * Terminal, no more reconnects.  Detail is one of: "stopped", "replaced" (close code 4409),
-     * "auth_failed" (HTTP 401/403 or close code 4401), or the server error code
+     * "auth_failed" (HTTP 401/403 or close code 4401; an HTTP 503 handshake is NOT terminal, it
+     * reconnects with DISCONNECTED detail "unavailable_or_auth"), or the server error code
      * (e.g. "protocol_unsupported").
      */
     STOPPED,
@@ -108,7 +109,8 @@ class ExecutorGatewayScheduler(
  * JSON heartbeat, dead-connection detection, reconnect with backoff, handshake watchdog.
  *
  * Terminal ([GatewayConnectionState.STOPPED]): [stop], close code 4409 ("replaced", so two
- * instances sharing a token do not ping-pong), HTTP 401/403 or close code 4401 ("auth_failed"),
+ * instances sharing a token do not ping-pong), HTTP 401/403 or close code 4401 ("auth_failed"; HTTP 503 at the
+ * handshake is ambiguous, see plan v4.3 item I, and keeps retrying with backoff),
  * protocol_unsupported, or a welcome with another protocol version.  The instance is single-use:
  * after STOPPED (for example once settings change) create a new one.  [stop] is idempotent and
  * safe after any terminal state.
@@ -311,21 +313,29 @@ class GatewayControlConnection(
                 log("control: replaced by a newer connection (4409); not reconnecting")
                 terminal("replaced")
             }
+            // 4401: SayHi accepts the handshake and closes with 4401 for a bad/revoked token.
+            // HTTP 401/403 at the handshake is unambiguous (e.g. a direct connection without the
+            // Sapps router), so it is terminal too.
             code == CLOSE_AUTH || httpStatus == 401 || httpStatus == 403 -> {
                 log("control: authentication failed; not reconnecting")
                 terminal("auth_failed")
             }
-            else -> {
-                generation++
-                tickTask?.cancel()
-                watchdogTask?.cancel()
-                socket = null
-                setState(GatewayConnectionState.DISCONNECTED, detail)
-                val delay = backoff.nextDelayMs()
-                log("control: reconnecting in ${delay / 1000} s")
-                reconnectTask = scheduler.schedule(delay, guarded { if (!stopped) connect() })
-            }
+            // The Sapps router turns a refused upgrade (401/403) into 503, so 503 cannot
+            // distinguish a bad token from a runtime that is down: keep retrying with backoff.
+            httpStatus == 503 -> reconnectLater(DETAIL_UNAVAILABLE_OR_AUTH)
+            else -> reconnectLater(detail)
         }
+    }
+
+    private fun reconnectLater(detail: String?) {
+        generation++
+        tickTask?.cancel()
+        watchdogTask?.cancel()
+        socket = null
+        setState(GatewayConnectionState.DISCONNECTED, detail)
+        val delay = backoff.nextDelayMs()
+        log("control: reconnecting in ${delay / 1000} s")
+        reconnectTask = scheduler.schedule(delay, guarded { if (!stopped) connect() })
     }
 
     private fun terminal(detail: String) {
@@ -401,6 +411,9 @@ class GatewayControlConnection(
         const val TOKEN_HEADER = "X-Gateway-Token"
         const val CLOSE_REPLACED = 4409
         const val CLOSE_AUTH = 4401
+
+        /** DISCONNECTED detail for an HTTP 503 handshake: server unavailable or token rejected (ambiguous). */
+        const val DETAIL_UNAVAILABLE_OR_AUTH = "unavailable_or_auth"
         const val HANDSHAKE_TIMEOUT_MS = 15_000L
         const val WELCOME_TIMEOUT_MS = 15_000L
         private const val TICK_MS = 1_000L

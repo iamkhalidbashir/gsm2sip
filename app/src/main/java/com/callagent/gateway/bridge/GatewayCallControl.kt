@@ -4,6 +4,7 @@ import android.util.Log
 import com.callagent.gateway.phonegateway.ActiveCall
 import com.callagent.gateway.phonegateway.CallState as WireCallState
 import com.callagent.gateway.phonegateway.ClientMessage
+import com.callagent.gateway.phonegateway.GatewayControlConnection
 import com.callagent.gateway.phonegateway.Dial
 import com.callagent.gateway.phonegateway.ExecutorGatewayScheduler
 import com.callagent.gateway.phonegateway.GatewayCallState
@@ -420,11 +421,9 @@ class GatewayCallControl(
                     lineAccepted = false
                     if (!stopRequested) {
                         uiLog("Control connection lost${detail?.let { " ($it)" } ?: ""}, reconnecting")
+                        val info = describeDisconnect(detail)
                         post {
-                            listener?.onConnectionState(
-                                CallControlTransport.ConnectionState.DISCONNECTED,
-                                "Gateway disconnected — reconnecting",
-                            )
+                            listener?.onConnectionState(CallControlTransport.ConnectionState.DISCONNECTED, info)
                         }
                     }
                 }
@@ -478,6 +477,13 @@ class GatewayCallControl(
         private const val MAX_PENDING_TERMINAL = 16
         private const val MAX_REASON = 64
         private val sessionCounter = AtomicInteger(50_000)
+
+        internal fun describeDisconnect(detail: String?): String =
+            if (detail == GatewayControlConnection.DETAIL_UNAVAILABLE_OR_AUTH) {
+                "SayHi unavailable or token rejected — retrying"
+            } else {
+                "Gateway disconnected — reconnecting"
+            }
 
         internal fun describeStop(detail: String?): String = when (detail) {
             "auth_failed" -> "Token rejected — check settings"

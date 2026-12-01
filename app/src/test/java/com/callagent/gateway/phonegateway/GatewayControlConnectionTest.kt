@@ -296,6 +296,26 @@ class GatewayControlConnectionTest {
     }
 
     @Test
+    fun handshake503IsNotTerminalAndReconnectsWithBackoff() {
+        val e = Env()
+        e.conn.start()
+        e.lastListener.onFailure(e.last, IOException("x"), e.response(503))
+        assertEquals(GatewayConnectionState.DISCONNECTED to "unavailable_or_auth", e.rec.states.last())
+        assertEquals(1, e.sockets.size)
+
+        // Repeated 503s follow 1, 2, 5, 10, 30, 30 s.
+        for (delay in listOf(1_000L, 2_000L, 5_000L, 10_000L, 30_000L, 30_000L)) {
+            val n = e.sockets.size
+            e.sched.advance(delay - 1)
+            assertEquals(n, e.sockets.size)
+            e.sched.advance(1)
+            assertEquals(n + 1, e.sockets.size)
+            e.lastListener.onFailure(e.last, IOException("x"), e.response(503))
+            assertEquals(GatewayConnectionState.DISCONNECTED to "unavailable_or_auth", e.rec.states.last())
+        }
+    }
+
+    @Test
     fun closeCode4401IsTerminalAuthFailed() {
         val e = Env()
         e.conn.start()

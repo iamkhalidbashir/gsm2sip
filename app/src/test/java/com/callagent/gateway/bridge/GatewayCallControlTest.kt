@@ -485,6 +485,16 @@ class GatewayCallControlTest {
     }
 
     @Test
+    fun disconnectTextsDistinguishAmbiguous503() {
+        assertEquals(
+            "SayHi unavailable or token rejected — retrying",
+            GatewayCallControl.describeDisconnect("unavailable_or_auth"),
+        )
+        assertEquals("Gateway disconnected — reconnecting", GatewayCallControl.describeDisconnect("dead"))
+        assertEquals("Gateway disconnected — reconnecting", GatewayCallControl.describeDisconnect(null))
+    }
+
+    @Test
     fun stopTextsAreUserFacing() {
         assertEquals("Token rejected — check settings", GatewayCallControl.describeStop("auth_failed"))
         assertTrue(GatewayCallControl.describeStop("replaced").startsWith("Replaced"))
