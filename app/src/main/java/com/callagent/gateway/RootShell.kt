@@ -97,6 +97,12 @@ object RootShell {
         return command.output
     }
 
+    fun execBoundedForOutput(cmd: String, timeoutMs: Long): String =
+        execBounded(cmd, timeoutMs).output
+
+    fun execBounded(cmd: String, timeoutMs: Long): BoundedRootResult =
+        BoundedRootExecutor().exec(cmd, timeoutMs)
+
     private fun executeInternal(command: Command) {
         try {
             val w = writer ?: return
@@ -156,5 +162,45 @@ object RootShell {
         writer = null
         reader = null
         Log.i(TAG, "Root shell destroyed")
+    }
+}
+
+data class BoundedRootResult(
+    val output: String,
+    val succeeded: Boolean,
+)
+
+internal class BoundedRootExecutor(
+    private val startProcess: (String) -> Process = { command ->
+        ProcessBuilder("su", "-c", command)
+            .redirectErrorStream(true)
+            .start()
+    },
+) {
+    fun exec(command: String, timeoutMs: Long): BoundedRootResult {
+        val process = try {
+            startProcess(command)
+        } catch (_: Exception) {
+            return BoundedRootResult("", false)
+        }
+        return try {
+            if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) BoundedRootResult("", false)
+            else BoundedRootResult(process.inputStream.bufferedReader().use { it.readText().trim() }, process.exitValue() == 0)
+        } catch (_: Exception) {
+            BoundedRootResult("", false)
+        } finally {
+            close(process)
+        }
+    }
+
+    fun execForOutput(command: String, timeoutMs: Long): String = exec(command, timeoutMs).output
+
+    private fun close(process: Process) {
+        try { process.outputStream.close() } catch (_: Exception) {}
+        try { process.inputStream.close() } catch (_: Exception) {}
+        try { process.errorStream.close() } catch (_: Exception) {}
+        if (process.isAlive) {
+            try { process.destroyForcibly() } catch (_: Exception) {}
+        }
     }
 }

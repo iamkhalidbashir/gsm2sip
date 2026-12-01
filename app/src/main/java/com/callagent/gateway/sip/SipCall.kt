@@ -140,6 +140,24 @@ class SipCall(
                 return true
             }
 
+            msg.isRequest && msg.method == "CANCEL" -> {
+                sipClient.sendResponse(
+                    SipBuilder.ok200(msg, sipClient.username, sipClient.publicIp, sipClient.localPort),
+                    remoteContactAddress ?: sipClient.serverAddress,
+                )
+                if (direction == Direction.INBOUND && state != State.ANSWERED) {
+                    originalInvite?.let { invite ->
+                        sipClient.sendResponse(
+                            SipBuilder.requestTerminated487(invite, localTag),
+                            remoteContactAddress ?: sipClient.serverAddress,
+                        )
+                    }
+                    state = State.TERMINATED
+                    listener?.onCallTerminated(this)
+                }
+                return true
+            }
+
             // Incoming BYE
             msg.isRequest && msg.method == "BYE" -> {
                 Log.i(TAG, "Received BYE for call $callId")

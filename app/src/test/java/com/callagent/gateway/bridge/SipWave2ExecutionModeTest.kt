@@ -2,7 +2,9 @@ package com.callagent.gateway.bridge
 
 import com.callagent.gateway.gsm.CallAudioSetupPolicy
 import com.callagent.gateway.rtp.PlaybackContentSource
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SipWave2ExecutionModeTest {
@@ -71,7 +73,7 @@ class SipWave2ExecutionModeTest {
         // Then: normal SIP signaling feeds decoded RTP into the proven audio policy.
         assertSame(PlaybackContentSource.RtpDecoded, mode.playbackContentSource)
         assertSame(DiallerActiveRtpPlan.StartNormalSipBridge, mode.diallerPlan)
-        assertSame(CallAudioSetupPolicy.Wave2SipCapture, mode.audioSetupPolicy)
+        assertTrue(mode.audioSetupPolicy is CallAudioSetupPolicy.Wave2SipCapture)
     }
 
     @Test
@@ -88,7 +90,64 @@ class SipWave2ExecutionModeTest {
         // Then: server-initiated SIP-Wave2 uses decoded RTP, the normal SIP bridge, and SIP capture.
         assertSame(PlaybackContentSource.RtpDecoded, mode.playbackContentSource)
         assertSame(DiallerActiveRtpPlan.StartNormalSipBridge, mode.diallerPlan)
-        assertSame(CallAudioSetupPolicy.Wave2SipCapture, mode.audioSetupPolicy)
+        assertTrue(mode.audioSetupPolicy is CallAudioSetupPolicy.Wave2SipCapture)
+    }
+
+    @Test
+    fun explicitDebugSipWave2GatesRequestedIsolationCapabilities() {
+        val mode = DiallerExecutionMode.select(
+            isDebug = true,
+            wave1LocalToneEnabled = false,
+            wave2SipAudioEnabled = true,
+            wave2MicIsolationEnabled = true,
+            wave2ReceiverIsolationEnabled = true,
+            diallerInitiated = true,
+        )
+
+        assertTrue(mode.audioSetupPolicy is CallAudioSetupPolicy.Wave2SipCapture)
+        assertTrue(mode.audioSetupPolicy.actions.runDelayedPhysicalMicIsolation)
+        assertTrue(mode.audioSetupPolicy.actions.runLocalReceiverIsolation)
+    }
+
+    @Test
+    fun defaultDebugWave1AndNonWave2RemainIsolationFree() {
+        val defaultDebug = DiallerExecutionMode.select(
+            isDebug = true,
+            wave1LocalToneEnabled = false,
+            wave2SipAudioEnabled = false,
+            wave2MicIsolationEnabled = true,
+            wave2ReceiverIsolationEnabled = true,
+            diallerInitiated = true,
+        )
+        val wave1 = DiallerExecutionMode.select(
+            isDebug = true,
+            wave1LocalToneEnabled = true,
+            wave2SipAudioEnabled = false,
+            wave2MicIsolationEnabled = true,
+            wave2ReceiverIsolationEnabled = true,
+            diallerInitiated = true,
+        )
+
+        assertFalse(defaultDebug.audioSetupPolicy.actions.runDelayedPhysicalMicIsolation)
+        assertFalse(defaultDebug.audioSetupPolicy.actions.runLocalReceiverIsolation)
+        assertFalse(wave1.audioSetupPolicy.actions.runDelayedPhysicalMicIsolation)
+        assertFalse(wave1.audioSetupPolicy.actions.runLocalReceiverIsolation)
+    }
+
+    @Test
+    fun releaseForcesRequestedIsolationCapabilitiesOff() {
+        val mode = DiallerExecutionMode.select(
+            isDebug = false,
+            wave1LocalToneEnabled = true,
+            wave2SipAudioEnabled = true,
+            wave2MicIsolationEnabled = true,
+            wave2ReceiverIsolationEnabled = true,
+            diallerInitiated = true,
+        )
+
+        assertSame(CallAudioSetupPolicy.Normal, mode.audioSetupPolicy)
+        assertFalse(mode.audioSetupPolicy.actions.runDelayedPhysicalMicIsolation)
+        assertFalse(mode.audioSetupPolicy.actions.runLocalReceiverIsolation)
     }
 
     @Test(expected = IllegalArgumentException::class)

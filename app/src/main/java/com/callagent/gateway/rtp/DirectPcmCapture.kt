@@ -34,7 +34,7 @@ internal class DirectPcmCapture(
             ?.toIntOrNull()
             ?: return false
         repeat(80) {
-            if (outputFile.length() >= WAV_HEADER_BYTES) {
+            if (outputFile.length() > WAV_HEADER_BYTES) {
                 reader = GrowingPcmFileReader(outputFile)
                 return true
             }

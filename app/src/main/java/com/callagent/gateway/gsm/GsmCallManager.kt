@@ -42,6 +42,8 @@ object GsmCallManager {
     private var mixerSnapshot: List<MixerControlState> = emptyList()
     private var mixerRestorePending = false
     private var activeAudioSetupPolicy: CallAudioSetupPolicy = CallAudioSetupPolicy.Normal
+    private var receiverIsolationVolumeLifecycle: ReceiverIsolationVolumeLifecycle? = null
+    private var receiverIsolationVolumeWasRestored = false
 
     /** Optional callback for routing important audio diagnostics to the
      *  app log viewer (Settings tab).  Set by GatewayService. */
@@ -260,6 +262,7 @@ object GsmCallManager {
                     // MICBIAS=0) in mixerSetupCmd — no need for API-level mute.
                     am.isMicrophoneMute = false
                     applyPlaybackVolumes(am, policy)
+                    applyReceiverIsolationVolume(am, policy)
 
                     if (actions.runActiveMixer) {
                         val setupMixer = {
@@ -344,10 +347,41 @@ object GsmCallManager {
         appLog("Vol: voice=$actualVoice(m=$muted), music=$actualMusic/$maxMusic(target=$musicVol)")
     }
 
+    private fun applyReceiverIsolationVolume(am: AudioManager, policy: CallAudioSetupPolicy) {
+        if (!policy.actions.runLocalReceiverIsolation) {
+            receiverIsolationVolumeWasRestored = false
+            return
+        }
+        val lifecycle = receiverIsolationVolumeLifecycle ?: ReceiverIsolationVolumeLifecycle(
+            object : ReceiverIsolationVolumeLifecycle.Operations {
+                override fun getVoiceVolume(): Int =
+                    am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+
+                override fun setVoiceVolume(volume: Int) {
+                    am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, volume, 0)
+                }
+            },
+        ).also { receiverIsolationVolumeLifecycle = it }
+        lifecycle.enable(enabled = true).failure?.let { exception ->
+            appLog("WAVE2_AUDIO receiver isolation volume failed: ${exception.message}")
+        }
+    }
+
+    private fun restoreReceiverIsolationVolume(): Boolean {
+        val lifecycle = receiverIsolationVolumeLifecycle ?: return false
+        lifecycle.restore().failure?.let { exception ->
+            appLog("WAVE2_AUDIO receiver isolation volume restore failed: ${exception.message}")
+        }
+        receiverIsolationVolumeLifecycle = null
+        receiverIsolationVolumeWasRestored = true
+        return true
+    }
+
     /** Restore audio state when call ends */
     @Synchronized
     private fun restoreAudio() {
         try {
+            val receiverIsolationUsed = restoreReceiverIsolationVolume() || receiverIsolationVolumeWasRestored
             // Single su call to restore all mixer controls
             batchMixerRestore()
 
@@ -362,14 +396,16 @@ object GsmCallManager {
                         am.setParameters("${profile.incallMusicParam}=false")
                     }
 
-                    // Unmute voice call stream and restore volume for normal phone use
-                    try {
-                        am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_UNMUTE, 0)
-                    } catch (_: SecurityException) {}
-                    try {
-                        val maxVc = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
-                        am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, (maxVc * 2 / 3).coerceAtLeast(1), 0)
-                    } catch (_: SecurityException) {}
+                    if (!receiverIsolationUsed) {
+                        // Unmute voice call stream and restore volume for normal phone use
+                        try {
+                            am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_UNMUTE, 0)
+                        } catch (_: SecurityException) {}
+                        try {
+                            val maxVc = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+                            am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, (maxVc * 2 / 3).coerceAtLeast(1), 0)
+                        } catch (_: SecurityException) {}
+                    }
                     Log.i(TAG, "Audio restored: earpiece, VoiceRx unmuted, echoRef=SLIM_RX, incall_music=false")
                 }
             }
@@ -377,6 +413,7 @@ object GsmCallManager {
             Log.e(TAG, "Failed to restore audio: ${e.message}")
         } finally {
             activeAudioSetupPolicy = CallAudioSetupPolicy.Normal
+            receiverIsolationVolumeWasRestored = false
         }
     }
 
@@ -532,9 +569,14 @@ object GsmCallManager {
 
     fun restorePreparedAudioIfIdle(context: Context) {
         if (activeCall == null) {
+            restoreReceiverIsolationVolume()
             batchMixerRestore(context)
             activeAudioSetupPolicy = CallAudioSetupPolicy.Normal
         }
+    }
+
+    fun restoreReceiverIsolationVolumeForTeardown() {
+        restoreReceiverIsolationVolume()
     }
 
     private fun persistMixerState(context: Context, snapshot: List<MixerControlState>): Boolean =

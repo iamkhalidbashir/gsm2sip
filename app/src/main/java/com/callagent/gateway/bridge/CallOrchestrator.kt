@@ -47,6 +47,8 @@ class CallOrchestrator(
         isDebug = BuildConfig.DEBUG,
         wave1LocalToneEnabled = BuildConfig.WAVE1_LOCAL_TONE,
         wave2SipAudioEnabled = BuildConfig.WAVE2_SIP_AUDIO,
+        wave2MicIsolationEnabled = BuildConfig.WAVE2_MIC_ISOLATION,
+        wave2ReceiverIsolationEnabled = BuildConfig.WAVE2_RECEIVER_ISOLATION,
         diallerInitiated = false,
     )
     private val playbackContentSource = buildExecutionMode.playbackContentSource
@@ -55,6 +57,7 @@ class CallOrchestrator(
     private var activeRtpSession: RtpSession? = null
     private var activeSipCall: SipCall? = null
     private var activeGsmCall: Call? = null
+    private val serverInitiatedLifecycle = ServerInitiatedSipToGsmLifecycle<SipCall>()
     @Volatile private var diallerInitiated = false
     @Volatile private var lastStateChangeTime = 0L
 
@@ -126,6 +129,8 @@ class CallOrchestrator(
             isDebug = BuildConfig.DEBUG,
             wave1LocalToneEnabled = BuildConfig.WAVE1_LOCAL_TONE,
             wave2SipAudioEnabled = BuildConfig.WAVE2_SIP_AUDIO,
+            wave2MicIsolationEnabled = BuildConfig.WAVE2_MIC_ISOLATION,
+            wave2ReceiverIsolationEnabled = BuildConfig.WAVE2_RECEIVER_ISOLATION,
             diallerInitiated = true,
         )
         activeDiallerPlan = executionMode.diallerPlan
@@ -162,7 +167,11 @@ class CallOrchestrator(
 
     override fun onRegistered() {
         Log.i(TAG, "SIP registered — ready for calls")
-        listener?.onStateChanged(BridgeState.IDLE, "SIP registered")
+        if (shouldPublishRegistrationReadiness(bridgeState)) {
+            listener?.onStateChanged(BridgeState.IDLE, "SIP registered")
+        } else {
+            Log.i(TAG, "SIP registered during $bridgeState — preserving active bridge")
+        }
     }
 
     override fun onRegistrationFailed() {
@@ -197,6 +206,7 @@ class CallOrchestrator(
     /** Handles termination from both SipClient.Listener and SipCall.Listener */
     override fun onCallTerminated(call: SipCall) {
         Log.i(TAG, "SIP call terminated: ${call.callId} (bridge=$bridgeState, retries=$sipCallRetries)")
+        serverInitiatedLifecycle.cancel(call)
         if (call != activeSipCall) return
 
         // If GSM is still ringing and we haven't exhausted retries, try again.
@@ -250,6 +260,36 @@ class CallOrchestrator(
     override fun onGsmCallActive(call: Call) {
         Log.i(TAG, "GSM call active")
         activeGsmCall = call
+
+        serverInitiatedLifecycle.takeForGsmActive()?.let { pending ->
+            bridgeState = BridgeState.BRIDGED
+            listener?.onStateChanged(bridgeState, "Bridged (outbound)")
+            Thread({
+                val sipCall = pending.call
+                activeAudioSetupPolicy = pending.audioSetupPolicy
+                val rtpPort = allocateRtpPort()
+                sipCall.listener = this
+                if (!serverInitiatedLifecycle.runIfCurrent(pending) {
+                        sipCall.accept(rtpPort)
+                    }
+                ) return@Thread
+
+                val addr = sipCall.remoteRtpAddress ?: sipClient.serverDomain
+                val port = sipCall.remoteRtpPort
+                val pt = sipCall.negotiatedPayloadType
+                if (port > 0) {
+                    if (!serverInitiatedLifecycle.isCurrent(pending)) return@Thread
+                    val session = startRtp(rtpPort, addr, port, pt)
+                    if (!serverInitiatedLifecycle.isCurrent(pending)) {
+                        session.stop()
+                        if (activeRtpSession === session) activeRtpSession = null
+                        return@Thread
+                    }
+                }
+                Log.i(TAG, "Outbound bridge established")
+            }, "SIP-Bridge").start()
+            return
+        }
 
         when (bridgeState) {
             BridgeState.SIP_CALLING, BridgeState.SIP_RINGING -> {
@@ -318,26 +358,7 @@ class CallOrchestrator(
                         Thread({ handleInboundFlow(call) }, "SIP-OutCall").start()
                     }
                 } else {
-                    // SIP-initiated OUTBOUND flow: GSM destination answered → start audio bridge
-                    bridgeState = BridgeState.BRIDGED
-                    listener?.onStateChanged(bridgeState, "Bridged (outbound)")
-
-                    // Answer the SIP call off the main thread
-                    Thread({
-                        activeSipCall?.let { sipCall ->
-                            val rtpPort = allocateRtpPort()
-                            sipCall.listener = this
-                            sipCall.accept(rtpPort)
-
-                            val addr = sipCall.remoteRtpAddress ?: sipClient.serverDomain
-                            val port = sipCall.remoteRtpPort
-                            val pt = sipCall.negotiatedPayloadType
-                            if (port > 0) {
-                                startRtp(rtpPort, addr, port, pt)
-                            }
-                        }
-                        Log.i(TAG, "Outbound bridge established")
-                    }, "SIP-Bridge").start()
+                    Log.w(TAG, "GSM active without a pending server-initiated SIP call")
                 }
             }
             else -> {}
@@ -488,6 +509,7 @@ class CallOrchestrator(
 
         // Dial via GSM SIM
         activeAudioSetupPolicy = buildExecutionMode.audioSetupPolicy
+        serverInitiatedLifecycle.begin(sipCall, activeAudioSetupPolicy)
         if (!GsmCallManager.makeCall(context, gsmDestination, activeAudioSetupPolicy)) {
             listener?.onError("Audio isolation failed — call not placed")
             tearDown("Audio isolation failed")
@@ -497,7 +519,7 @@ class CallOrchestrator(
     // ── RTP ─────────────────────────────────────────────
 
     private fun startRtp(localPort: Int, remoteAddr: String, remotePort: Int,
-                         payloadType: Int = RtpPacket.PT_PCMA) {
+                         payloadType: Int = RtpPacket.PT_PCMA): RtpSession {
         // Re-assert RECORD_AUDIO appops SYNCHRONOUSLY before AudioRecord
         // creation.  Must complete before RtpSession.start() so AudioFlinger
         // sees "allow" when the record thread begins reading.  Running async
@@ -530,6 +552,11 @@ class CallOrchestrator(
                 Log.e(TAG, "RTP error: $error")
                 listener?.onError("RTP: $error")
             }
+            override fun onRtpFatalFailure(error: String) {
+                Log.e(TAG, "Fatal RTP failure: $error")
+                listener?.onError("RTP: $error")
+                tearDown("Fatal RTP failure")
+            }
             override fun onRtpTimeout() {
                 Log.w(TAG, "RTP timeout — no audio from Asterisk, tearing down")
                 tearDown("RTP timeout")
@@ -543,6 +570,7 @@ class CallOrchestrator(
         }
         session.start()
         activeRtpSession = session
+        return session
     }
 
     // ── Teardown ────────────────────────────────────────
@@ -567,6 +595,7 @@ class CallOrchestrator(
                 sipClient.removeCall(it.callId)
             }
             activeSipCall = null
+            serverInitiatedLifecycle.clear()
 
             activeGsmCall?.let { call ->
                 try {
@@ -676,12 +705,16 @@ class CallOrchestrator(
             }
         } catch (_: Exception) {}
         activeSipCall = null
+        serverInitiatedLifecycle.clear()
         try {
             activeGsmCall?.disconnect()
         } catch (_: Exception) {}
         activeGsmCall = null
         pendingRtpAddr = null
         diallerInitiated = false
+        GsmCallManager.restoreReceiverIsolationVolumeForTeardown()
+        GsmCallManager.restorePreparedAudioIfIdle(context)
+        activeAudioSetupPolicy = CallAudioSetupPolicy.Normal
         bridgeState = BridgeState.IDLE
         lastStateChangeTime = System.currentTimeMillis()
         listener?.onStateChanged(BridgeState.IDLE, reason)
@@ -689,6 +722,9 @@ class CallOrchestrator(
     }
 
     companion object {
+        internal fun shouldPublishRegistrationReadiness(current: BridgeState): Boolean =
+            current == BridgeState.IDLE
+
         private const val TAG = "CallOrchestrator"
         private const val SIP_CALL_TIMEOUT_MS = 30_000L
         private const val GSM_DIAL_TIMEOUT_MS = 45_000L

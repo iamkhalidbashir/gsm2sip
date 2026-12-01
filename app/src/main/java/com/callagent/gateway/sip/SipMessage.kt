@@ -305,6 +305,20 @@ object SipBuilder {
         }
     }
 
+    fun requestTerminated487(invite: SipMessage, toTag: String): String {
+        val to = invite.to ?: ""
+        val toWithTag = if (to.contains(";tag=")) to else "$to;tag=$toTag"
+        return buildString {
+            append("SIP/2.0 487 Request Terminated\r\n")
+            append("Via: ${invite.via}\r\n")
+            append("To: $toWithTag\r\n")
+            append("From: ${invite.from}\r\n")
+            append("Call-ID: ${invite.callId}\r\n")
+            append("CSeq: ${invite.cseq}\r\n")
+            append("Content-Length: 0\r\n\r\n")
+        }
+    }
+
     fun ack(
         targetUri: String,
         via: String?, toHeader: String?, fromHeader: String?,

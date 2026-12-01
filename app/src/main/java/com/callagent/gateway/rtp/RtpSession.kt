@@ -58,9 +58,11 @@ class RtpSession(
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
     private var directPcmCapture: DirectPcmCapture? = null
+    private var directCaptureLifecycle: DirectCaptureIsolationLifecycle? = null
     private var directPcmPlayback: DirectPcmPlayback? = null
     @Volatile private var captureTapEnabled = false
     private val captureLifecycleLock = Any()
+    private val initialIncallMusicReady = CountDownLatch(1)
     private val delayedIncallMusicReady = CountDownLatch(1)
 
     // Codec
@@ -129,6 +131,7 @@ class RtpSession(
         fun onRtpStarted()
         fun onRtpStopped()
         fun onRtpError(error: String)
+        fun onRtpFatalFailure(error: String) {}
         fun onRtpTimeout() {}  // No RTP received for RTP_TIMEOUT_MS
         fun onRtpStats(stats: String) {}  // Periodic detailed stats
         fun onWave1LocalToneComplete() {}
@@ -192,7 +195,7 @@ class RtpSession(
             else -> 16000  // G.722
         }
 
-        val directConfig = profile.directCapture
+        val directConfig = directCaptureConfig()
         val wideband = payloadType != RtpPacket.PT_PCMA && payloadType != RtpPacket.PT_PCMU
         val configs = if (directConfig == null) buildCaptureConfigs(wideband) else emptyList()
 
@@ -367,7 +370,7 @@ class RtpSession(
      * direction (GSM→SIP) takes longer to come up.
      */
     private fun captureInitAndLoop() {
-        profile.directCapture?.let { config ->
+        directCaptureConfig()?.let { config ->
             val defaultRemoteInet = try {
                 InetAddress.getByName(remoteAddr)
             } catch (e: Exception) {
@@ -542,6 +545,7 @@ class RtpSession(
     fun stop() {
         if (!running.getAndSet(false)) return
         Log.i(TAG, "Stopping RTP session on port $localPort")
+        initialIncallMusicReady.countDown()
         delayedIncallMusicReady.countDown()
 
         audioRecord?.let {
@@ -550,11 +554,18 @@ class RtpSession(
         }
         audioRecord = null
 
-        synchronized(captureLifecycleLock) {
-            directPcmCapture?.close()
-            directPcmCapture = null
-            disableCaptureTapLocked()
+        val captureCleanupFatal = synchronized(captureLifecycleLock) {
+            val cleanup = directCaptureLifecycle?.cleanup()
+            cleanup
+                ?: run {
+                    directPcmCapture?.close()
+                    directPcmCapture = null
+                    disableCaptureTapLocked()
+                }
+            directCaptureLifecycle = null
+            cleanup?.fatal == true
         }
+        if (captureCleanupFatal) reportFatalCaptureLifecycleFailure()
 
         directPcmPlayback?.close()
         directPcmPlayback = null
@@ -639,87 +650,122 @@ class RtpSession(
         }
         if (!running.get()) return false
 
-        if (!delayedIncallMusicReady.await(3, TimeUnit.SECONDS) || !running.get()) {
-            Log.e(TAG, "CAPTURE_TAP route settle prerequisite not completed")
+        val readiness = if (plan.waitForSafetyRetoggle) delayedIncallMusicReady else initialIncallMusicReady
+        if (!readiness.await(3, TimeUnit.SECONDS) || !running.get()) {
+            Log.e(TAG, "CAPTURE_TAP playback prerequisite not completed")
             return false
         }
 
-        synchronized(captureLifecycleLock) {
-            if (!running.get()) return false
-            val enable = DeviceProfile.resolveCmd(plan.enableCmd)
-            val readback = DeviceProfile.resolveCmd(plan.readbackCmd)
-            if (enable.isEmpty() || readback.isEmpty()) {
-                Log.e(TAG, "CAPTURE_TAP tinymix unavailable")
-                return false
+        var stats: String? = null
+        val enabled = synchronized(captureLifecycleLock) {
+            if (!running.get()) {
+                false
+            } else {
+                val enable = DeviceProfile.resolveCmd(plan.enableCmd)
+                val readback = DeviceProfile.resolveCmd(plan.readbackCmd)
+                if (enable.isEmpty() || readback.isEmpty()) {
+                    Log.e(TAG, "CAPTURE_TAP tinymix unavailable")
+                    false
+                } else {
+                    val output = RootShell.execBoundedForOutput(
+                        "$enable; enable_rc=\$?; echo ENABLE_EXIT=\$enable_rc; " +
+                            "$readback; readback_rc=\$?; echo READBACK_EXIT=\$readback_rc",
+                        timeoutMs = 8000,
+                    )
+                    if (!CaptureTapReadback.isEnabled(output, plan) || !running.get()) {
+                        captureTapEnabled = true
+                        disableCaptureTapLocked()
+                        Log.e(TAG, "CAPTURE_TAP enable/readback failed: ${output.lineSequence().joinToString(" | ")}")
+                        stats = "Capture tap enable/readback failed"
+                        false
+                    } else {
+                        captureTapEnabled = true
+                        Log.i(TAG, "CAPTURE_TAP enabled after ${plan.settleDelayMs}ms route settle")
+                        stats = "Capture tap enabled: ${plan.controls.joinToString()}"
+                        true
+                    }
+                }
             }
-            val output = RootShell.execForOutput(
-                "$enable; enable_rc=\$?; echo ENABLE_EXIT=\$enable_rc; " +
-                    "$readback; readback_rc=\$?; echo READBACK_EXIT=\$readback_rc",
-                timeoutMs = 8000,
-            )
-            if (!CaptureTapReadback.isEnabled(output) || !running.get()) {
-                captureTapEnabled = true
-                disableCaptureTapLocked()
-                Log.e(TAG, "CAPTURE_TAP enable/readback failed: ${output.lineSequence().joinToString(" | ")}")
-                listener?.onRtpStats("Capture tap enable/readback failed")
-                return false
-            }
-            captureTapEnabled = true
-            Log.i(TAG, "CAPTURE_TAP enabled after ${plan.settleDelayMs}ms route settle")
-            listener?.onRtpStats("Capture tap enabled: VOC_REC_DL")
-            return true
         }
+        stats?.let { listener?.onRtpStats(it) }
+        return enabled
     }
 
-    private fun disableCaptureTapLocked() {
-        if (!captureTapEnabled) return
-        val plan = CaptureTapPlan.select(audioSetupPolicy.actions, profile) ?: return
-        val disable = DeviceProfile.resolveCmd(plan.disableCmd)
+    private fun disableCaptureTapLocked(): Boolean {
+        if (!captureTapEnabled) return true
+        val plan = CaptureTapPlan.select(audioSetupPolicy.actions, profile) ?: return false
         val readback = DeviceProfile.resolveCmd(plan.readbackCmd)
-        if (disable.isEmpty() || readback.isEmpty()) {
+        if (readback.isEmpty()) {
             Log.e(TAG, "CAPTURE_TAP disable skipped: tinymix unavailable")
-            return
+            return false
         }
-        repeat(2) { attempt ->
-            val output = RootShell.execForOutput(
-                "$disable; disable_rc=\$?; echo DISABLE_EXIT=\$disable_rc; " +
-                    "$readback; readback_rc=\$?; echo READBACK_EXIT=\$readback_rc",
-                timeoutMs = 5000,
-            )
-            if (CaptureTapReadback.isDisabled(output)) {
-                captureTapEnabled = false
-                Log.i(TAG, "CAPTURE_TAP disabled after direct capture close attempt=${attempt + 1}")
-                return
+        plan.controls.zip(plan.disableCmds).forEach { (control, disableCmd) ->
+            val disable = DeviceProfile.resolveCmd(disableCmd)
+            if (disable.isEmpty()) return false
+            var disabled = false
+            for (attempt in 1..2) {
+                val output = RootShell.execBoundedForOutput(
+                    "$disable; disable_rc=\$?; echo DISABLE_EXIT=\$disable_rc; " +
+                        "$readback; readback_rc=\$?; echo READBACK_EXIT=\$readback_rc",
+                    timeoutMs = 5000,
+                )
+                if (CaptureTapReadback.isControlDisabled(output, plan, control)) {
+                    disabled = true
+                    Log.i(TAG, "CAPTURE_TAP $control disabled after direct capture close attempt=$attempt")
+                    break
+                }
+                Log.e(TAG, "CAPTURE_TAP $control disable verification failed attempt=$attempt: ${output.lineSequence().joinToString(" | ")}")
             }
-            Log.e(TAG, "CAPTURE_TAP disable verification failed attempt=${attempt + 1}: ${output.lineSequence().joinToString(" | ")}")
+            if (!disabled) return false
         }
-        listener?.onRtpStats("Capture tap disable verification failed")
+        captureTapEnabled = false
+        return true
     }
 
     private fun directCaptureLoop(config: PcmCaptureConfig, defaultRemoteInet: InetAddress) {
         val capture = DirectPcmCapture(context, config, localPort)
-        val started = try {
-            synchronized(captureLifecycleLock) {
-                if (!running.get()) {
-                    disableCaptureTapLocked()
-                    false
-                } else {
-                    directPcmCapture = capture
-                    capture.start()
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Direct PCM capture start exception: ${e.message}")
-            false
+        val voiceTxDeviceMute = if (audioSetupPolicy.actions.runDelayedPhysicalMicIsolation) {
+            VoiceTxDeviceMute(context)
+        } else {
+            null
         }
-        if (!started) {
+        val lifecycle = DirectCaptureIsolationLifecycle(
+            operations = object : DirectCaptureIsolationLifecycle.Operations {
+                override fun startDirectCapture(): Boolean {
+                    directPcmCapture = capture
+                    return capture.start()
+                }
+
+                override fun closeDirectCapture() {
+                    capture.close()
+                    if (directPcmCapture === capture) directPcmCapture = null
+                }
+
+                override fun disableCaptureTap(): Boolean = disableCaptureTapLocked()
+
+                override fun preflightVoiceTxDeviceMute(): Boolean =
+                    voiceTxDeviceMute?.run(VoiceTxDeviceMuteOperation.Preflight) == true
+
+                override fun muteVoiceTxDevice(): Boolean =
+                    voiceTxDeviceMute?.run(VoiceTxDeviceMuteOperation.Mute) == true
+
+                override fun restoreVoiceTxDevice(): Boolean =
+                    voiceTxDeviceMute?.run(VoiceTxDeviceMuteOperation.Restore) == true
+            },
+            isolatePhysicalMic = voiceTxDeviceMute != null,
+        )
+        val startResult = synchronized(captureLifecycleLock) {
+            if (!running.get()) {
+                lifecycle.cleanup()
+            } else {
+                directCaptureLifecycle = lifecycle
+                lifecycle.start()
+            }
+        }
+        if (startResult.fatal) reportFatalCaptureLifecycleFailure()
+        if (!startResult.started) {
             Log.e(TAG, "Direct PCM capture failed to start for ${config.card}:${config.device}")
             listener?.onRtpStats("Direct PCM capture failed: ${config.card}:${config.device}")
-            synchronized(captureLifecycleLock) {
-                capture.close()
-                if (directPcmCapture === capture) directPcmCapture = null
-                disableCaptureTapLocked()
-            }
             while (running.get()) sendSilencePackets(5000, defaultRemoteInet)
             return
         }
@@ -729,7 +775,8 @@ class RtpSession(
         val pacer = RtpFramePacer()
         try {
             while (running.get()) {
-                val pcm = capture.readFrame(frameBytes) { running.get() } ?: break
+                val captured = capture.readFrame(frameBytes) { running.get() } ?: break
+                val pcm = captured
                 rawCaptureRms = pcmRms(pcm)
                 if (rawCaptureRms < noiseGateThreshold) {
                     java.util.Arrays.fill(pcm, 0.toByte())
@@ -744,11 +791,12 @@ class RtpSession(
                 sendCapturedPcm(pcm, defaultRemoteInet)
             }
         } finally {
-            synchronized(captureLifecycleLock) {
-                capture.close()
-                if (directPcmCapture === capture) directPcmCapture = null
-                disableCaptureTapLocked()
+            val cleanupResult = synchronized(captureLifecycleLock) {
+                lifecycle.cleanup().also {
+                    if (directCaptureLifecycle === lifecycle) directCaptureLifecycle = null
+                }
             }
+            if (cleanupResult.fatal) reportFatalCaptureLifecycleFailure()
         }
         if (DirectCaptureExitAction.select(running.get()) === DirectCaptureExitAction.KeepNatAlive) {
             Log.w(TAG, "Direct PCM capture ended — keeping RTP/NAT alive with silence")
@@ -756,16 +804,15 @@ class RtpSession(
         }
     }
 
+    private fun reportFatalCaptureLifecycleFailure() {
+        Log.e(TAG, "Direct capture lifecycle cleanup was not verifiable")
+        listener?.onRtpFatalFailure("Direct capture lifecycle cleanup was not verifiable")
+    }
+
+    private fun directCaptureConfig(): PcmCaptureConfig? = profile.directCapture
+
     private fun applyCaptureGain(pcm: ByteArray) {
-        if (captureGain <= 1) return
-        for (i in 0 until pcm.size / 2) {
-            val lo = pcm[i * 2].toInt() and 0xFF
-            val hi = pcm[i * 2 + 1].toInt()
-            val sample = ((hi shl 8) or lo) * captureGain
-            val clamped = sample.coerceIn(-32768, 32767)
-            pcm[i * 2] = (clamped and 0xFF).toByte()
-            pcm[i * 2 + 1] = ((clamped shr 8) and 0xFF).toByte()
-        }
+        Pcm16Gain.apply(pcm, captureGain)
     }
 
     private fun sendCapturedPcm(pcm: ByteArray, defaultRemoteInet: InetAddress) {
@@ -1067,6 +1114,7 @@ class RtpSession(
             enableFrameworkPlaybackViaMixer()
             enableFrameworkHalParams()
         }
+        initialIncallMusicReady.countDown()
 
         if (playbackContentSource === PlaybackContentSource.Wave1LocalTone) {
             if (directPlayback != null || track == null) {

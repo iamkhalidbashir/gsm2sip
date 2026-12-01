@@ -9,6 +9,12 @@ val wave1LocalToneEnabled = providers.gradleProperty("wave1LocalTone")
 val wave2SipAudioEnabled = providers.gradleProperty("wave2SipAudio")
     .map { it == "true" }
     .orElse(false)
+val wave2MicIsolationEnabled = providers.gradleProperty("wave2MicIsolation")
+    .map { it == "true" }
+    .orElse(false)
+val wave2ReceiverIsolationEnabled = providers.gradleProperty("wave2ReceiverIsolation")
+    .map { it == "true" }
+    .orElse(false)
 
 if (wave1LocalToneEnabled.get() && wave2SipAudioEnabled.get()) {
     throw GradleException("wave1LocalTone and wave2SipAudio are mutually exclusive debug modes")
@@ -22,27 +28,52 @@ android {
         applicationId = "com.callagent.gateway"
         minSdk = 26
         targetSdk = 34
-        versionCode = 376
-        versionName = "2.8.98"
+        versionCode = 381
+        versionName = "2.9.3-multimedia9"
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
+        externalNativeBuild {
+            cmake {
+                cppFlags += "-std=c++17"
+            }
+        }
     }
 
     buildTypes {
         debug {
             applicationIdSuffix = ".dev"
-            versionNameSuffix = "-multimedia9"
             buildConfigField("boolean", "WAVE1_LOCAL_TONE", wave1LocalToneEnabled.get().toString())
             buildConfigField("boolean", "WAVE2_SIP_AUDIO", wave2SipAudioEnabled.get().toString())
+            buildConfigField("boolean", "WAVE2_MIC_ISOLATION", wave2MicIsolationEnabled.get().toString())
+            buildConfigField("boolean", "WAVE2_RECEIVER_ISOLATION", wave2ReceiverIsolationEnabled.get().toString())
         }
         release {
             isMinifyEnabled = false
             buildConfigField("boolean", "WAVE1_LOCAL_TONE", "false")
             buildConfigField("boolean", "WAVE2_SIP_AUDIO", "false")
+            buildConfigField("boolean", "WAVE2_MIC_ISOLATION", "false")
+            buildConfigField("boolean", "WAVE2_RECEIVER_ISOLATION", "false")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
 
     buildFeatures {
         buildConfig = true
+    }
+
+    ndkVersion = "26.3.11579264"
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
     }
 
     compileOptions {

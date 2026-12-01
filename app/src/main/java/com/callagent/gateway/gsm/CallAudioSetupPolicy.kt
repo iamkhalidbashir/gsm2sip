@@ -10,6 +10,8 @@ data class CallAudioSetupActions(
     val setVoiceStreamVolume: Boolean,
     val setMusicToMaximum: Boolean,
     val runDelayedCaptureTap: Boolean,
+    val runDelayedPhysicalMicIsolation: Boolean,
+    val runLocalReceiverIsolation: Boolean,
     val retainHalToggle: Boolean,
     val retainCapture: Boolean,
     val retainAudioTrack: Boolean,
@@ -30,6 +32,8 @@ sealed interface CallAudioSetupPolicy {
             setVoiceStreamVolume = true,
             setMusicToMaximum = false,
             runDelayedCaptureTap = false,
+            runDelayedPhysicalMicIsolation = false,
+            runLocalReceiverIsolation = false,
             retainHalToggle = true,
             retainCapture = true,
             retainAudioTrack = true,
@@ -48,6 +52,8 @@ sealed interface CallAudioSetupPolicy {
             setVoiceStreamVolume = false,
             setMusicToMaximum = true,
             runDelayedCaptureTap = false,
+            runDelayedPhysicalMicIsolation = false,
+            runLocalReceiverIsolation = false,
             retainHalToggle = true,
             retainCapture = true,
             retainAudioTrack = true,
@@ -55,7 +61,10 @@ sealed interface CallAudioSetupPolicy {
         )
     }
 
-    object Wave2SipCapture : CallAudioSetupPolicy {
+    data class Wave2SipCapture(
+        val physicalMicIsolationEnabled: Boolean = false,
+        val localReceiverIsolationEnabled: Boolean = false,
+    ) : CallAudioSetupPolicy {
         override val actions = CallAudioSetupActions(
             runPreCallMixer = false,
             captureMixerSnapshot = false,
@@ -66,6 +75,8 @@ sealed interface CallAudioSetupPolicy {
             setVoiceStreamVolume = false,
             setMusicToMaximum = true,
             runDelayedCaptureTap = true,
+            runDelayedPhysicalMicIsolation = physicalMicIsolationEnabled,
+            runLocalReceiverIsolation = localReceiverIsolationEnabled,
             retainHalToggle = true,
             retainCapture = true,
             retainAudioTrack = true,

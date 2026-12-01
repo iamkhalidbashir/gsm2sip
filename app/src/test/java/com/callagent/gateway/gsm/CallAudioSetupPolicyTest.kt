@@ -20,6 +20,8 @@ class CallAudioSetupPolicyTest {
         assertTrue(actions.runIncallMusicMixer)
         assertTrue(actions.setVoiceStreamVolume)
         assertFalse(actions.setMusicToMaximum)
+        assertFalse(actions.runDelayedPhysicalMicIsolation)
+        assertFalse(actions.runLocalReceiverIsolation)
     }
 
     @Test
@@ -38,6 +40,8 @@ class CallAudioSetupPolicyTest {
         assertFalse(actions.setVoiceStreamVolume)
         assertTrue(actions.setMusicToMaximum)
         assertFalse(actions.runDelayedCaptureTap)
+        assertFalse(actions.runDelayedPhysicalMicIsolation)
+        assertFalse(actions.runLocalReceiverIsolation)
     }
 
     @Test
@@ -55,7 +59,7 @@ class CallAudioSetupPolicyTest {
 
     @Test
     fun sipWave2PolicyAddsOnlyDelayedCaptureTap() {
-        val actions = CallAudioSetupPolicy.Wave2SipCapture.actions
+        val actions = CallAudioSetupPolicy.Wave2SipCapture().actions
 
         assertFalse(actions.runPreCallMixer)
         assertFalse(actions.captureMixerSnapshot)
@@ -66,5 +70,44 @@ class CallAudioSetupPolicyTest {
         assertFalse(actions.setVoiceStreamVolume)
         assertTrue(actions.setMusicToMaximum)
         assertTrue(actions.runDelayedCaptureTap)
+        assertFalse(actions.runDelayedPhysicalMicIsolation)
+        assertFalse(actions.runLocalReceiverIsolation)
     }
+
+    @Test
+    fun sipWave2PolicyPreservesCurrentActionValues() {
+        val actions = CallAudioSetupPolicy.Wave2SipCapture().actions
+
+        assertFalse(actions.runPreCallMixer)
+        assertFalse(actions.captureMixerSnapshot)
+        assertFalse(actions.runMixerDiscovery)
+        assertFalse(actions.forceSpeakerRoute)
+        assertFalse(actions.runActiveMixer)
+        assertFalse(actions.runIncallMusicMixer)
+        assertFalse(actions.setVoiceStreamVolume)
+        assertTrue(actions.setMusicToMaximum)
+        assertTrue(actions.runDelayedCaptureTap)
+        assertTrue(actions.retainHalToggle)
+        assertTrue(actions.retainCapture)
+        assertTrue(actions.retainAudioTrack)
+        assertTrue(actions.retainTeardown)
+        assertFalse(actions.runDelayedPhysicalMicIsolation)
+        assertFalse(actions.runLocalReceiverIsolation)
+    }
+
+    @Test
+    fun receiverIsolationKeepsWave2MusicMaximumAndMicIsolationDisabled() {
+        // Given: the receiver-only Wave2 diagnostic build configuration.
+        val actions = CallAudioSetupPolicy.Wave2SipCapture(
+            physicalMicIsolationEnabled = false,
+            localReceiverIsolationEnabled = true,
+        ).actions
+
+        // When: its audio setup contract is inspected.
+        // Then: only receiver volume isolation is enabled while Wave2 music remains maximum.
+        assertTrue(actions.setMusicToMaximum)
+        assertFalse(actions.runDelayedPhysicalMicIsolation)
+        assertTrue(actions.runLocalReceiverIsolation)
+    }
+
 }

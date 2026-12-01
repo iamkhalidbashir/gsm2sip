@@ -47,6 +47,8 @@ internal data class DiallerExecutionMode(
             isDebug: Boolean,
             wave1LocalToneEnabled: Boolean,
             wave2SipAudioEnabled: Boolean,
+            wave2MicIsolationEnabled: Boolean = false,
+            wave2ReceiverIsolationEnabled: Boolean = false,
             diallerInitiated: Boolean,
         ): DiallerExecutionMode {
             require(!isDebug || !(wave1LocalToneEnabled && wave2SipAudioEnabled)) {
@@ -63,7 +65,10 @@ internal data class DiallerExecutionMode(
             val audioSetupPolicy = if (
                 isDebug && wave2SipAudioEnabled
             ) {
-                CallAudioSetupPolicy.Wave2SipCapture
+                CallAudioSetupPolicy.Wave2SipCapture(
+                    physicalMicIsolationEnabled = wave2MicIsolationEnabled,
+                    localReceiverIsolationEnabled = wave2ReceiverIsolationEnabled,
+                )
             } else if (
                 isDebug && diallerInitiated && wave1LocalToneEnabled
             ) {

@@ -22,13 +22,6 @@ internal object QualcommMultiMedia9Profile {
         "Incall_Music Audio Mixer MultiMedia2",
     )
 
-    private const val MIC_OFF =
-        "tinymix 'VoiceMMode1_Tx Mixer TX_CDC_DMA_TX_3_MMode1' 0 0 2>/dev/null; " +
-        "tinymix 'TX_AIF1_CAP Mixer DEC2' 0 2>/dev/null; " +
-        "tinymix 'TX_AIF1_CAP Mixer DEC3' 0 2>/dev/null; " +
-        "tinymix 'ADC1_MIXER Switch' 0 2>/dev/null; " +
-        "tinymix 'ADC2_MIXER Switch' 0 2>/dev/null"
-
     private const val INJECTION_ON =
         "tinymix 'Incall_Music Audio Mixer MultiMedia1' 1 0 2>/dev/null; " +
         "tinymix 'Incall_Music Audio Mixer MultiMedia2' 1 0 2>/dev/null; " +
@@ -73,7 +66,7 @@ internal object QualcommMultiMedia9Profile {
         mixerDiagGrep =
             "tinymix 2>&1 | grep -iE '(MultiMedia9|Incall_Music|VoiceMMode1_Tx|PROXY_TX|AFE_PCM|TX_AIF1_CAP|ADC[12]_MIXER|Voice Tx Mute|PRI_MI2S_RX_Voice|SPK Active)'",
         musicVolPercent = 100,
-        captureGain = 4,
+        captureGain = 5,
         playbackGain = 1,
         noiseGateThreshold = 50,
         echoGateThreshold = 300,
