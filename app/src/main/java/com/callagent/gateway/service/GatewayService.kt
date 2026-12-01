@@ -35,7 +35,6 @@ import com.callagent.gateway.net.StunClient
 import com.callagent.gateway.sip.SipClient
 import java.net.Inet4Address
 import java.net.NetworkInterface
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /**
@@ -47,8 +46,8 @@ import kotlin.concurrent.thread
  */
 class GatewayService : Service() {
 
-    private var callControl: CallControlTransport? = null
-    private var orchestrator: CallOrchestrator? = null
+    @Volatile private var callControl: CallControlTransport? = null
+    @Volatile private var orchestrator: CallOrchestrator? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
@@ -77,8 +76,9 @@ class GatewayService : Service() {
     private var currentCallIncoming = true
     private var currentCallNumber = ""
 
-    /** Prevents concurrent startGateway / reconnect threads */
-    private val initializing = AtomicBoolean(false)
+    /** Serialises startGateway / reconnect / stop and discards superseded init threads. */
+    private val initCoordinator = GatewayInitCoordinator()
+    private val stopped: Boolean get() = initCoordinator.isStopped
 
     // ── Network change detection ────────────────────────
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -170,7 +170,7 @@ class GatewayService : Service() {
 
     private fun reconnect() {
         if (stopped || !hasConfig()) return
-        if (!initializing.compareAndSet(false, true)) {
+        val gen = initCoordinator.beginReconnect() ?: run {
             Log.i(TAG, "Reconnect skipped — already initializing")
             return
         }
@@ -187,9 +187,9 @@ class GatewayService : Service() {
 
         thread(name = "gateway-reconnect") {
             try {
-                initCallControl()
+                initCallControl(gen)
             } finally {
-                initializing.set(false)
+                initCoordinator.finish(gen)
             }
         }
     }
@@ -237,7 +237,15 @@ class GatewayService : Service() {
         // This prevents redundant ACTION_START intents (e.g. from the
         // Activity opening, START_STICKY restart, or BootReceiver) from
         // killing an active SIP registration or call bridge.
-        if (!stopped && callControl != null) {
+        val gen = initCoordinator.beginStart()
+        if (gen == null) {
+            if (callControl == null) {
+                // The client is still being built (STUN can take ~36 s); a second init would
+                // create a second SipClient and orphan the first.
+                Log.i(TAG, "startGateway: initialization in progress, skipping restart")
+                broadcastStatus("STARTING", "Starting...")
+                return
+            }
             Log.i(TAG, "startGateway: already running, skipping restart")
             // Broadcast current state so the Activity picks up the live status
             val state = orchestrator?.bridgeState ?: CallOrchestrator.BridgeState.IDLE
@@ -256,7 +264,6 @@ class GatewayService : Service() {
         callControl?.stop()
         orchestrator = null
         callControl = null
-        stopped = false
 
         // Load call stats from persistent store so counters survive restarts
         onlineSince = 0L
@@ -300,6 +307,7 @@ class GatewayService : Service() {
             Log.e(TAG, "Missing SIP configuration")
             broadcastLog("ERROR: Missing server or username")
             broadcastStatus("ERROR", "Missing SIP configuration")
+            initCoordinator.finish(gen)
             stopSelf()
             return
         }
@@ -307,6 +315,7 @@ class GatewayService : Service() {
             Log.e(TAG, "Missing gateway configuration")
             broadcastLog("ERROR: Missing gateway URL or token")
             broadcastStatus("ERROR", "Missing gateway configuration")
+            initCoordinator.finish(gen)
             stopSelf()
             return
         }
@@ -353,7 +362,6 @@ class GatewayService : Service() {
             )
         }
         acquireLocks()
-        initializing.set(true)
 
         // Run network I/O off the main thread (Android blocks sockets on main thread)
         thread(name = "gateway-init") {
@@ -362,28 +370,26 @@ class GatewayService : Service() {
                 // Magisk su takes 4+ seconds on first invocation (root server
                 // startup).  Must complete before any calls can arrive.
                 forceAllowRecordAudio()
-                initCallControl()
+                initCallControl(gen)
             } finally {
-                initializing.set(false)
+                initCoordinator.finish(gen)
             }
         }
     }
 
     /** Shared init — called from both startGateway and reconnect threads. */
-    private fun initCallControl() {
+    private fun initCallControl(gen: Int) {
         when (cfgMode) {
-            TransportMode.SIP -> initSipClient()
-            TransportMode.GATEWAY -> initGatewayControl()
+            TransportMode.SIP -> initSipClient(gen)
+            TransportMode.GATEWAY -> initGatewayControl(gen)
         }
     }
 
     /** SayHi Gateway: no STUN, no SIP registration — the WebSocket client does its own connecting. */
-    private fun initGatewayControl() {
+    private fun initGatewayControl(gen: Int) {
         val localIp = getLocalIp()
-        currentLocalIp = localIp
+        if (initCoordinator.isStale(gen)) return
         broadcastLog("Local IP: $localIp")
-
-        if (stopped) return
 
         val cc = try {
             createGatewayCallControl(this, cfgGatewayUrl, cfgGatewayToken, cfgLineId, cfgLineNumber)
@@ -394,6 +400,8 @@ class GatewayService : Service() {
             return
         }
         attachCallControl(
+            gen,
+            localIp,
             cc,
             startedLog = "[v${BuildConfig.VERSION_NAME}] Gateway client started, connecting to " +
                 (Uri.parse(cfgGatewayUrl).host ?: "?"),
@@ -402,9 +410,9 @@ class GatewayService : Service() {
     }
 
     /** Shared SIP init (STUN + SipClient). */
-    private fun initSipClient() {
+    private fun initSipClient(gen: Int) {
         val localIp = getLocalIp()
-        currentLocalIp = localIp
+        if (initCoordinator.isStale(gen)) return
         broadcastLog("Local IP: $localIp")
 
         // STUN: discover public IP for NAT traversal
@@ -413,13 +421,12 @@ class GatewayService : Service() {
             null
         }
         val publicIp = stunResult?.publicIp ?: localIp
+        if (initCoordinator.isStale(gen)) return
         if (stunResult != null) {
             broadcastLog("STUN public IP: ${stunResult.publicIp}:${stunResult.publicPort}")
         } else {
             broadcastLog("STUN failed, using local IP for SDP")
         }
-
-        if (stopped) return
 
         val sip = SipClient(
             username = cfgUser,
@@ -432,6 +439,8 @@ class GatewayService : Service() {
         )
 
         attachCallControl(
+            gen,
+            localIp,
             SipCallControl(sip),
             startedLog = "[v${BuildConfig.VERSION_NAME}] SIP client started, registering with $cfgServer:$cfgPort",
             startedStatus = "Registering with $cfgServer",
@@ -439,9 +448,13 @@ class GatewayService : Service() {
     }
 
     /** Wire an orchestrator to [cc] and start it (the part of init shared by both transports). */
-    private fun attachCallControl(cc: CallControlTransport, startedLog: String, startedStatus: String) {
-        callControl = cc
-
+    private fun attachCallControl(
+        gen: Int,
+        localIp: String,
+        cc: CallControlTransport,
+        startedLog: String,
+        startedStatus: String,
+    ) {
         val orch = CallOrchestrator(this, cc)
         orch.listener = object : CallOrchestrator.OrchestratorListener {
             override fun onStateChanged(state: CallOrchestrator.BridgeState, info: String) {
@@ -519,7 +532,18 @@ class GatewayService : Service() {
                 broadcastLog("RTP: $stats")
             }
         }
-        orchestrator = orch
+        // Publish the orchestrator and the client together; a superseded or stopped init
+        // installs nothing (the orchestrator was never started, the client never started).
+        val published = initCoordinator.publish(gen) {
+            currentLocalIp = localIp
+            callControl = cc
+            orchestrator = orch
+        }
+        if (!published) {
+            Log.i(TAG, "Discarding superseded ${cc.name} client")
+            cc.stop()
+            return
+        }
         orch.start()
 
         cc.logSink = { msg -> broadcastLog("${cc.name}: $msg") }
@@ -535,13 +559,20 @@ class GatewayService : Service() {
             broadcastLog("ERROR: ${cc.name} start failed — ${e.message}")
             broadcastStatus("ERROR", "${cc.name} start failed: ${e.message}")
         }
+
+        // A stop that landed between publish and start has already stopped (unstarted) objects;
+        // what we just started would be orphaned, so undo it.
+        if (initCoordinator.isStale(gen)) {
+            Log.i(TAG, "Init superseded while starting — stopping the ${cc.name} client")
+            orch.stop()
+            cc.stop()
+            if (orchestrator === orch) orchestrator = null
+            if (callControl === cc) callControl = null
+        }
     }
 
-    @Volatile private var stopped = false
-
     private fun stopGateway() {
-        if (stopped) return
-        stopped = true
+        if (!initCoordinator.stop()) return
         refreshMobileDataWarning()
         onlineSince = 0L
         Log.i(TAG, "Stopping gateway")
