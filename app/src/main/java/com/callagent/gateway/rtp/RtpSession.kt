@@ -16,12 +16,6 @@ import com.callagent.gateway.PcmPlaybackConfig
 import com.callagent.gateway.RootShell
 import com.callagent.gateway.gsm.CallAudioSetupPolicy
 import com.callagent.gateway.gsm.GsmCallManager
-import java.net.DatagramPacket
-import java.net.DatagramSocket
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.SocketTimeoutException
-import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -47,14 +41,27 @@ import java.util.concurrent.atomic.AtomicBoolean
 class RtpSession(
     private val context: Context,
     private val localPort: Int,
-    private val remoteAddr: String,
-    private val remotePort: Int,
-    private val payloadType: Int = RtpPacket.PT_PCMA,
+    private val transport: MediaTransport,
     private val playbackContentSource: PlaybackContentSource = PlaybackContentSource.RtpDecoded,
     private val audioSetupPolicy: CallAudioSetupPolicy = CallAudioSetupPolicy.Normal,
 ) {
+    constructor(
+        context: Context,
+        localPort: Int,
+        remoteAddr: String,
+        remotePort: Int,
+        payloadType: Int = RtpPacket.PT_PCMA,
+        playbackContentSource: PlaybackContentSource = PlaybackContentSource.RtpDecoded,
+        audioSetupPolicy: CallAudioSetupPolicy = CallAudioSetupPolicy.Normal,
+    ) : this(
+        context,
+        localPort,
+        RtpMediaTransport(localPort, remoteAddr, remotePort, payloadType),
+        playbackContentSource,
+        audioSetupPolicy,
+    )
+
     private val running = AtomicBoolean(false)
-    private var socket: DatagramSocket? = null
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
     private var directPcmCapture: DirectPcmCapture? = null
@@ -65,42 +72,22 @@ class RtpSession(
     private val initialIncallMusicReady = CountDownLatch(1)
     private val delayedIncallMusicReady = CountDownLatch(1)
 
-    // Codec
-    private val g722Encoder = G722Codec()
-    private val g722Decoder = G722Codec()
-
-    // RTP state
-    private var txSequence = 0
-    private var txTimestamp = 0L
-    private val txSsrc = (Math.random() * 0xFFFFFFFFL).toLong()
-
-    // Symmetric RTP: latch onto the actual source address of received packets
-    @Volatile private var latchedAddr: InetAddress? = null
-    @Volatile private var latchedPort: Int = 0
-
-    // Jitter buffer for received packets.  Capacity 8 (160ms) absorbs
-    // network jitter without audible gaps.  The playback loop drains
-    // excess above 5 (100ms) to bound latency — acceptable for a GSM
-    // bridge that already has 100-200ms of inherent GSM latency.
-    // Previous capacity=3 was too aggressive: any slight jitter caused
-    // packet drops and choppy audio.
-    private val jitterBuffer = ArrayBlockingQueue<ByteArray>(8)
-
-    // RTP inactivity tracking
-    @Volatile private var lastRtpReceivedTime = 0L
+    // RTP inactivity tracking (last-receive time is kept by the transport)
     private val RTP_TIMEOUT_MS = 30_000L  // 30 seconds with no RTP = dead call
 
     // Packet counters and audio diagnostics
-    @Volatile var txPacketCount = 0L; private set
-    @Volatile var rxPacketCount = 0L; private set
+    val txPacketCount: Long get() = transport.txFrameCount
+    val rxPacketCount: Long get() = transport.rxFrameCount
     @Volatile var playbackFrames = 0L; private set
     @Volatile var captureRms = 0; private set
     @Volatile var playbackRms = 0; private set
     @Volatile var rawCaptureRms = 0; private set  // Before echo gate — 0 means source is silent
     @Volatile var audioSourceName = "none"; private set
     @Volatile private var playbackUsageName = "MEDIA"
-    @Volatile private var firstRxInfo = ""
-    @Volatile private var firstTxInfo = ""
+
+    init {
+        transport.captureLevels = { rawCaptureRms to captureRms }
+    }
 
     // Capture and playback rates may differ.  VOICE_CALL on MSM8930
     // only initializes at 8 kHz; G.722 decoding outputs 16 kHz PCM.
@@ -139,19 +126,10 @@ class RtpSession(
 
     fun start() {
         if (running.getAndSet(true)) return
-        Log.i(TAG, "Starting RTP session: local=$localPort remote=$remoteAddr:$remotePort pt=$payloadType")
 
-        try {
-            socket = DatagramSocket(null).apply {
-                reuseAddress = true
-                bind(InetSocketAddress(localPort))
-                soTimeout = 100
-                receiveBufferSize = 262144
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to bind RTP socket on port $localPort: ${e.message}")
+        if (!transport.start()) {
             running.set(false)
-            listener?.onRtpError("Socket bind failed: ${e.message}")
+            listener?.onRtpError(transport.startError ?: "Transport start failed")
             return
         }
 
@@ -160,17 +138,9 @@ class RtpSession(
             return
         }
 
-        // Send initial RTP keepalive to punch NAT pinhole before audio starts
-        try {
-            val remoteInet = InetAddress.getByName(remoteAddr)
-            sendSilencePackets(500, remoteInet)
-            Log.i(TAG, "Sent NAT punch-through burst to $remoteAddr:$remotePort")
-        } catch (e: Exception) {
-            Log.w(TAG, "NAT punch-through failed: ${e.message}")
-        }
-
-        lastRtpReceivedTime = System.currentTimeMillis()
-        Thread({ receiveLoop() }, "RTP-Recv-$localPort").start()
+        // Transport opens the media path (RTP: NAT punch burst), resets the
+        // receive clock and starts its receive thread.
+        transport.beginMedia { running.get() }
         Thread({ playbackLoop() }, "RTP-Play-$localPort").start()
         Thread({ captureInitAndLoop() }, "RTP-Capt-$localPort").start()
         Thread({ timeoutLoop() }, "RTP-Timeout-$localPort").start()
@@ -190,13 +160,10 @@ class RtpSession(
      */
     private fun initAudio(): Boolean {
         // Playback rate matches codec output rate.  G.722 decodes to 16 kHz.
-        playbackRate = when (payloadType) {
-            RtpPacket.PT_PCMA, RtpPacket.PT_PCMU -> 8000
-            else -> 16000  // G.722
-        }
+        playbackRate = transport.playbackSampleRate
 
         val directConfig = directCaptureConfig()
-        val wideband = payloadType != RtpPacket.PT_PCMA && payloadType != RtpPacket.PT_PCMU
+        val wideband = transport.captureSampleRate > 8000
         val configs = if (directConfig == null) buildCaptureConfigs(wideband) else emptyList()
 
         var record: AudioRecord? = null
@@ -371,18 +338,12 @@ class RtpSession(
      */
     private fun captureInitAndLoop() {
         directCaptureConfig()?.let { config ->
-            val defaultRemoteInet = try {
-                InetAddress.getByName(remoteAddr)
-            } catch (e: Exception) {
-                Log.e(TAG, "Direct capture remote address failed: ${e.message}")
-                return
-            }
             val tapPlan = CaptureTapPlan.select(audioSetupPolicy.actions, profile)
             if (tapPlan != null && !enableCaptureTapAfterRouteSettles(tapPlan)) {
-                while (running.get()) sendSilencePackets(5000, defaultRemoteInet)
+                while (running.get()) sendSilencePackets(5000)
                 return
             }
-            directCaptureLoop(config, defaultRemoteInet)
+            directCaptureLoop(config)
             return
         }
         // Fast path: AudioRecord was already initialized in initAudio (warm boot)
@@ -397,8 +358,7 @@ class RtpSession(
         // as silent.  This handles both cold-boot AudioRecord unavailability
         // AND sources that initialize but deliver no audio (e.g., VOICE_CALL
         // on Exynos 9820 where the HAL doesn't route voice data to capture).
-        val wideband = payloadType != RtpPacket.PT_PCMA && payloadType != RtpPacket.PT_PCMU
-        val defaultRemoteInet = InetAddress.getByName(remoteAddr)
+        val wideband = transport.captureSampleRate > 8000
         val maxFallbacks = 5  // Maximum silent-source fallback cycles
 
         for (fallback in 0 until maxFallbacks) {
@@ -423,7 +383,7 @@ class RtpSession(
                 if (!running.get()) return
 
                 reAssertAppOps()
-                sendSilencePackets(500, defaultRemoteInet)
+                sendSilencePackets(500)
 
                 for (cfg in configs) {
                     if (cfg.source in silentSourceIds) continue
@@ -462,7 +422,7 @@ class RtpSession(
 
                 if (attempt < maxAttempts && running.get()) {
                     Log.w(TAG, "All remaining sources failed (fallback=$fallback attempt=$attempt/$maxAttempts), retrying in 2s")
-                    sendSilencePackets(2000, defaultRemoteInet)
+                    sendSilencePackets(2000)
                 }
             }
 
@@ -483,7 +443,7 @@ class RtpSession(
         // Continue sending silence RTP so the caller at least hears the agent.
         Log.e(TAG, "All capture sources exhausted — capture disabled, keeping NAT alive for playback")
         while (running.get()) {
-            sendSilencePackets(5000, defaultRemoteInet)
+            sendSilencePackets(5000)
         }
     }
 
@@ -512,34 +472,13 @@ class RtpSession(
     /**
      * Send silence RTP packets for the specified duration (ms).
      *
-     * Keeps the NAT pinhole alive and prevents Asterisk's RTP timeout
-     * while AudioRecord is unavailable on cold boot.  Uses proper RTP
-     * sequencing (txSequence/txTimestamp) so captureLoop() can take
-     * over seamlessly when AudioRecord finally initializes.
+     * Keeps the media path alive (RTP: NAT pinhole, Asterisk's RTP timeout)
+     * while AudioRecord is unavailable on cold boot.  The transport keeps
+     * its own sequencing so captureLoop() can take over seamlessly when
+     * AudioRecord finally initializes.
      */
-    private fun sendSilencePackets(durationMs: Long, defaultRemoteInet: InetAddress) {
-        val intervalMs = 20L  // one RTP frame = 20ms
-        val end = System.currentTimeMillis() + durationMs
-
-        val silencePayload = RtpSilencePayload.create(payloadType)
-
-        while (System.currentTimeMillis() < end && running.get()) {
-            try {
-                val destAddr = latchedAddr ?: defaultRemoteInet
-                val destPort = if (latchedAddr != null) latchedPort else remotePort
-
-                val packet = RtpPacket(payloadType, txSequence, txTimestamp, txSsrc, silencePayload)
-                val data = packet.encode()
-                socket?.send(DatagramPacket(data, data.size, destAddr, destPort))
-
-                txSequence = (txSequence + 1) and 0xFFFF
-                txPacketCount++
-                txTimestamp += 160  // 20ms at 8000Hz RTP clock
-            } catch (e: Exception) {
-                if (running.get()) Log.w(TAG, "Silence RTP send error: ${e.message}")
-            }
-            Thread.sleep(intervalMs)
-        }
+    private fun sendSilencePackets(durationMs: Long) {
+        transport.sendSilence(durationMs) { running.get() }
     }
 
     fun stop() {
@@ -576,9 +515,7 @@ class RtpSession(
         }
         audioTrack = null
 
-        socket?.close()
-        socket = null
-        jitterBuffer.clear()
+        transport.stop()
 
         listener?.onRtpStopped()
     }
@@ -722,7 +659,7 @@ class RtpSession(
         return true
     }
 
-    private fun directCaptureLoop(config: PcmCaptureConfig, defaultRemoteInet: InetAddress) {
+    private fun directCaptureLoop(config: PcmCaptureConfig) {
         val capture = DirectPcmCapture(context, config, localPort)
         val voiceTxDeviceMute = if (audioSetupPolicy.actions.runDelayedPhysicalMicIsolation) {
             VoiceTxDeviceMute(context)
@@ -766,7 +703,7 @@ class RtpSession(
         if (!startResult.started) {
             Log.e(TAG, "Direct PCM capture failed to start for ${config.card}:${config.device}")
             listener?.onRtpStats("Direct PCM capture failed: ${config.card}:${config.device}")
-            while (running.get()) sendSilencePackets(5000, defaultRemoteInet)
+            while (running.get()) sendSilencePackets(5000)
             return
         }
 
@@ -788,7 +725,7 @@ class RtpSession(
                     forwardedFrames++
                 }
                 pacer.awaitNextFrame()
-                sendCapturedPcm(pcm, defaultRemoteInet)
+                sendCapturedPcm(pcm)
             }
         } finally {
             val cleanupResult = synchronized(captureLifecycleLock) {
@@ -800,7 +737,7 @@ class RtpSession(
         }
         if (DirectCaptureExitAction.select(running.get()) === DirectCaptureExitAction.KeepNatAlive) {
             Log.w(TAG, "Direct PCM capture ended — keeping RTP/NAT alive with silence")
-            while (running.get()) sendSilencePackets(5000, defaultRemoteInet)
+            while (running.get()) sendSilencePackets(5000)
         }
     }
 
@@ -815,32 +752,8 @@ class RtpSession(
         Pcm16Gain.apply(pcm, captureGain)
     }
 
-    private fun sendCapturedPcm(pcm: ByteArray, defaultRemoteInet: InetAddress) {
-        val encoded = when (payloadType) {
-            RtpPacket.PT_G722 -> {
-                val pcm16k = if (captureRate == 8000) upsample8kTo16k(pcm) else pcm
-                g722Encoder.encode(pcm16k)
-            }
-            RtpPacket.PT_PCMA -> if (captureRate == 8000) PcmaCodec.encode8k(pcm) else PcmaCodec.encode(pcm)
-            else -> {
-                val pcm16k = if (captureRate == 8000) upsample8kTo16k(pcm) else pcm
-                g722Encoder.encode(pcm16k)
-            }
-        }
-        if (txPacketCount < 3) {
-            val hexHead = encoded.take(16).joinToString(" ") { "%02X".format(it) }
-            val pcmHex = pcm.take(32).joinToString(" ") { "%02X".format(it) }
-            Log.i(TAG, "TX#$txPacketCount: rawRMS=$rawCaptureRms capRMS=$captureRms pcm=[$pcmHex] enc=[$hexHead]")
-            if (txPacketCount == 0L) firstTxInfo = "capRMS=$captureRms enc=$hexHead"
-        }
-        val destAddr = latchedAddr ?: defaultRemoteInet
-        val destPort = if (latchedAddr != null) latchedPort else remotePort
-        val packet = RtpPacket(payloadType, txSequence, txTimestamp, txSsrc, encoded)
-        val data = packet.encode()
-        socket?.send(DatagramPacket(data, data.size, destAddr, destPort))
-        txSequence = (txSequence + 1) and 0xFFFF
-        txPacketCount++
-        txTimestamp += 160
+    private fun sendCapturedPcm(pcm: ByteArray) {
+        transport.sendPcmFrame(pcm, pcm.size, captureRate)
     }
 
     /**
@@ -860,7 +773,6 @@ class RtpSession(
         // Buffer: 20ms of PCM at the actual capture sample rate
         val samplesPerFrame = captureRate / 50  // 160 @ 8kHz, 320 @ 16kHz
         val pcmBuf = ByteArray(samplesPerFrame * 2)
-        val defaultRemoteInet = InetAddress.getByName(remoteAddr)
         var silenceFrameCount = 0
 
         while (running.get()) {
@@ -962,51 +874,12 @@ class RtpSession(
                     captureRms = 0
                 }
 
-                sendCapturedPcm(pcmBuf, defaultRemoteInet)
+                sendCapturedPcm(pcmBuf)
             } catch (e: Exception) {
                 if (running.get()) Log.e(TAG, "Capture error: ${e.message}")
             }
         }
         return true  // Normal exit (call ended)
-    }
-
-    // ── Receive: RTP recv → jitter buffer ───────────────
-
-    private fun receiveLoop() {
-        val buf = ByteArray(4096)
-        while (running.get()) {
-            try {
-                val packet = DatagramPacket(buf, buf.size)
-                socket?.receive(packet) ?: break
-                val rtp = RtpPacket.decode(buf, packet.length) ?: continue
-
-                // Symmetric RTP: latch onto the actual source address
-                if (latchedAddr == null) {
-                    latchedAddr = packet.address
-                    latchedPort = packet.port
-                    Log.i(TAG, "Symmetric RTP: latched to ${packet.address.hostAddress}:${packet.port}")
-                }
-
-                lastRtpReceivedTime = System.currentTimeMillis()
-                rxPacketCount++
-                // Log first packet details for debugging
-                if (rxPacketCount == 1L) {
-                    val hexHead = rtp.payload.take(16).joinToString(" ") { "%02X".format(it) }
-                    firstRxInfo = "pt=${rtp.payloadType} len=${rtp.payload.size} hex=$hexHead"
-                    Log.i(TAG, "First RX: $firstRxInfo")
-                }
-                if (rtp.payloadType == payloadType || rtp.payloadType == RtpPacket.PT_PCMA || rtp.payloadType == RtpPacket.PT_G722) {
-                    if (!jitterBuffer.offer(rtp.payload)) {
-                        jitterBuffer.poll() // drop oldest
-                        jitterBuffer.offer(rtp.payload)
-                    }
-                }
-            } catch (_: SocketTimeoutException) {
-                // normal
-            } catch (e: Exception) {
-                if (running.get()) Log.e(TAG, "Receive error: ${e.message}")
-            }
-        }
     }
 
     // ── RTP inactivity timeout ─────────────────────────
@@ -1041,8 +914,8 @@ class RtpSession(
 
                 // Log detailed stats every 5s
                 val extraInfo = buildString {
-                    if (firstRxInfo.isNotEmpty() && txPacketCount < 500) append(" [RX: $firstRxInfo]")
-                    if (firstTxInfo.isNotEmpty() && txPacketCount < 500) append(" [TX: $firstTxInfo]")
+                    if (transport.firstRxInfo.isNotEmpty() && txPacketCount < 500) append(" [RX: ${transport.firstRxInfo}]")
+                    if (transport.firstTxInfo.isNotEmpty() && txPacketCount < 500) append(" [TX: ${transport.firstTxInfo}]")
                 }
                 // Include current volume state for debugging
                 val volInfo = try {
@@ -1059,13 +932,13 @@ class RtpSession(
                 val cpuInfo = getCpuStats()
                 val stats = "tx=$txPacketCount rx=$rxPacketCount play=$playbackFrames " +
                         "capRMS=$captureRms rawCapRMS=$rawCaptureRms playRMS=$playbackRms src=$audioSourceName " +
-                        "rate=${captureRate}/${playbackRate} jbuf=${jitterBuffer.size} " +
+                        "rate=${captureRate}/${playbackRate} jbuf=${transport.playbackQueueSize} " +
                         "gates:echo=$echoGatedFrames noise=$noiseGatedFrames fwd=$forwardedFrames dt=$doubleTalkFrames echoG=${"%.2f".format(echoGainRatio)}" +
                         "$cpuInfo$volInfo" + extraInfo
                 Log.i(TAG, "RTP: $stats")
                 listener?.onRtpStats(stats)
 
-                val elapsed = System.currentTimeMillis() - lastRtpReceivedTime
+                val elapsed = System.currentTimeMillis() - transport.lastReceivedTimeMs
                 if (elapsed > RTP_TIMEOUT_MS) {
                     Log.w(TAG, "RTP timeout: no packets received for ${elapsed / 1000}s")
                     listener?.onRtpTimeout()
@@ -1143,12 +1016,10 @@ class RtpSession(
                 // Keep at most 5 (100ms) — enough headroom to absorb
                 // jitter without audible gaps.  100ms is still well within
                 // the GSM bridge's inherent latency budget.
-                while (jitterBuffer.size > 5) {
-                    jitterBuffer.poll()
-                }
+                transport.trimPlaybackQueue(5)
 
-                val encoded = jitterBuffer.poll(18, TimeUnit.MILLISECONDS)
-                if (encoded == null) {
+                val pcm = transport.pollPlaybackPcm(18)
+                if (pcm == null) {
                     // Write silence to keep AudioTrack fed and prevent underruns.
                     if (directPlayback != null) directPlayback.write(silenceFrame, playbackRate)
                     else track?.write(outputSilenceFrame, 0, outputSilenceFrame.size)
@@ -1156,17 +1027,6 @@ class RtpSession(
                     currentPlaybackActive = false
                     wasPlayingSilence = true
                     continue
-                }
-
-                // Decode based on codec.  G.722 outputs 16 kHz natively;
-                // PCMA always decodes to 8 kHz (playbackRate==8000).
-                val pcm = when (payloadType) {
-                    RtpPacket.PT_G722 -> g722Decoder.decodeToBytes(encoded)
-                    RtpPacket.PT_PCMA -> {
-                        if (playbackRate == 8000) PcmaCodec.decode8k(encoded)
-                        else PcmaCodec.decode(encoded)
-                    }
-                    else -> g722Decoder.decodeToBytes(encoded)
                 }
 
                 // Fade-in after silence: prevents modem DSP AGC spike that
@@ -1315,46 +1175,6 @@ class RtpSession(
             pcm[i * 2] = (faded and 0xFF).toByte()
             pcm[i * 2 + 1] = ((faded shr 8) and 0xFF).toByte()
         }
-    }
-
-    /**
-     * Upsample 8 kHz PCM16 to 16 kHz using 4-tap Catmull-Rom interpolation.
-     * Each input sample produces two output samples: the original sample
-     * and a midpoint computed as (-s[i-1] + 9*s[i] + 9*s[i+1] - s[i+2]) / 16.
-     *
-     * This provides ~35 dB spectral image rejection vs ~6 dB for simple
-     * linear interpolation, suppressing artifacts in the 4-8 kHz band that
-     * G.722's upper sub-band would otherwise encode as spurious content.
-     */
-    private fun upsample8kTo16k(input: ByteArray): ByteArray {
-        val n = input.size / 2
-        val output = ByteArray(n * 4) // 2x samples, 2 bytes each
-
-        // Read all input samples into an array for random access
-        val s = IntArray(n)
-        for (i in 0 until n) {
-            val lo = input[i * 2].toInt() and 0xFF
-            val hi = input[i * 2 + 1].toInt()
-            s[i] = (hi shl 8) or lo
-        }
-
-        for (i in 0 until n) {
-            // Even output: original sample (pass-through)
-            val even = s[i]
-
-            // Odd output: 4-tap Catmull-Rom midpoint interpolation
-            val sm1 = if (i > 0) s[i - 1] else s[0]
-            val s0 = s[i]
-            val s1 = if (i + 1 < n) s[i + 1] else s[n - 1]
-            val s2 = if (i + 2 < n) s[i + 2] else s[n - 1]
-            val mid = ((-sm1 + 9 * s0 + 9 * s1 - s2 + 8) shr 4).coerceIn(-32768, 32767)
-
-            output[i * 4] = (even and 0xFF).toByte()
-            output[i * 4 + 1] = ((even shr 8) and 0xFF).toByte()
-            output[i * 4 + 2] = (mid and 0xFF).toByte()
-            output[i * 4 + 3] = ((mid shr 8) and 0xFF).toByte()
-        }
-        return output
     }
 
     /** Compute RMS level of PCM16 little-endian audio buffer (0-32767) */
