@@ -9,7 +9,7 @@ import com.callagent.gateway.RootShell
 
 /**
  * Auto-starts the gateway service on device boot.
- * Only starts if SIP credentials are configured.
+ * Only starts if the selected transport (SIP credentials or gateway URL + token) is configured.
  *
  * Also pre-grants RECORD_AUDIO permission at the earliest possible moment
  * (before GatewayService starts) so the permission is settled by the time
@@ -29,19 +29,16 @@ class BootReceiver : BroadcastReceiver() {
             // here gives extra lead time on cold boot before any call arrives.
             earlyPermissionSetup(context)
 
-            val prefs = context.getSharedPreferences("gateway", Context.MODE_PRIVATE)
+            val prefs = context.getSharedPreferences(GatewayPrefs.NAME, Context.MODE_PRIVATE)
             if (!prefs.getBoolean("autoconnect", true)) {
                 Log.i(TAG, "Autoconnect disabled, skipping")
                 return
             }
-            val server = prefs.getString("server", "") ?: ""
-            val user = prefs.getString("user", "") ?: ""
+            val settings = GatewayPrefs.load(prefs)
 
-            if (server.isNotEmpty() && user.isNotEmpty()) {
+            if (settings.isComplete) {
                 Log.i(TAG, "Config found, starting gateway service")
-                val port = prefs.getInt("port", 5060)
-                val pass = prefs.getString("pass", "") ?: ""
-                GatewayService.start(context, server, port, user, pass)
+                GatewayService.start(context, settings)
             } else {
                 Log.i(TAG, "No config, skipping auto-start")
             }

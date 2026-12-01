@@ -41,17 +41,18 @@ interface MediaTransport {
     var captureLevels: (() -> Pair<Int, Int>)?
 
     /**
-     * Acquire network resources.  Returns false on failure (see [startError]).
-     * May block the caller thread.  Transports should not connect lazily:
-     * block until ready or failed, so a true result means [sendPcmFrame] and
-     * [pollPlaybackPcm] are usable.
+     * Acquire local resources.  Returns false on failure (see [startError]).
+     * May block the caller thread.  RTP binds its UDP socket here.  A transport that
+     * must not talk to the peer before local audio is ready (the gateway media
+     * socket) does no network I/O here and connects in [beginMedia] instead.
      */
     fun start(): Boolean
 
     /**
      * Called once after local audio is initialised and before the capture/playback
-     * threads start: open the media path (e.g. NAT punch), reset [lastReceivedTimeMs]
-     * and begin receiving.  [isActive] reports whether the owning session is running.
+     * threads start: open the media path (RTP: NAT punch; gateway: connect the media
+     * socket), reset [lastReceivedTimeMs] and begin receiving.  [isActive] reports
+     * whether the owning session is running.
      */
     fun beginMedia(isActive: () -> Boolean)
 

@@ -12,6 +12,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -22,7 +23,12 @@ import com.callagent.gateway.GatewayApp
 import com.callagent.gateway.MainActivity
 import com.callagent.gateway.R
 import com.callagent.gateway.RootShell
+import com.callagent.gateway.bridge.CallControlTransport
 import com.callagent.gateway.bridge.CallOrchestrator
+import com.callagent.gateway.bridge.SipCallControl
+import com.callagent.gateway.bridge.TransportMode
+import com.callagent.gateway.bridge.TransportModeSelector
+import com.callagent.gateway.bridge.createGatewayCallControl
 import com.callagent.gateway.gsm.GsmCallManager
 import com.callagent.gateway.net.StunClient
 import com.callagent.gateway.sip.SipClient
@@ -32,14 +38,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /**
- * Foreground service: keeps the SIP client registered 24/7.
+ * Foreground service: keeps the call-control link (SIP registration, or the SayHi
+ * Gateway WebSocket) up 24/7.
  *
  * Holds a WiFi lock and wake lock to prevent the device from
  * sleeping and dropping the SIP registration.
  */
 class GatewayService : Service() {
 
-    private var sipClient: SipClient? = null
+    private var callControl: CallControlTransport? = null
     private var orchestrator: CallOrchestrator? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -49,7 +56,13 @@ class GatewayService : Service() {
     private var cfgPort = 5060
     private var cfgUser = ""
     private var cfgPass = ""
+    private var cfgMode = TransportMode.SIP
+    private var cfgGatewayUrl = ""
+    private var cfgGatewayToken = ""
     private var currentLocalIp = ""
+
+    /** Persistent warning shown in the notification and the UI status; "" when none. */
+    @Volatile private var mobileDataWarning = ""
 
     // ── Call tracking ───────────────────────────────────
     private var onlineSince = 0L
@@ -72,10 +85,12 @@ class GatewayService : Service() {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 Log.i(TAG, "Network available")
+                refreshMobileDataWarning()
                 checkNetworkChanged()
             }
             override fun onLost(network: Network) {
                 Log.i(TAG, "Network lost")
+                refreshMobileDataWarning()
                 // During an active GSM call, cellular data goes SUSPENDED which
                 // fires onLost.  This is normal Android behavior — do NOT tear
                 // down the bridge.  WiFi still carries SIP/RTP traffic.
@@ -93,6 +108,7 @@ class GatewayService : Service() {
                 reconnect()
             }
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                refreshMobileDataWarning()
                 checkNetworkChanged()
             }
         }
@@ -116,7 +132,7 @@ class GatewayService : Service() {
     private fun checkNetworkChanged() {
         // Skip if no prior IP (first start handles its own init)
         if (currentLocalIp.isEmpty()) return
-        if (cfgServer.isEmpty()) return
+        if (!hasConfig()) return
         // During an active call, skip network checks — cellular SUSPENDED
         // is normal and WiFi handles SIP/RTP traffic.
         val busy = orchestrator?.bridgeState?.let {
@@ -126,7 +142,8 @@ class GatewayService : Service() {
         val newIp = getLocalIp()
         if (newIp == "0.0.0.0") return
         val ipChanged = newIp != currentLocalIp
-        val notRegistered = sipClient?.registered != true
+        // Gateway mode: the client reconnects by itself; only an IP change rebuilds it.
+        val notRegistered = cfgMode == TransportMode.SIP && callControl?.isReady != true
         if (ipChanged || notRegistered) {
             if (ipChanged) broadcastLog("Network changed: $currentLocalIp → $newIp")
             else broadcastLog("Network recovered, reconnecting...")
@@ -134,8 +151,13 @@ class GatewayService : Service() {
         }
     }
 
+    private fun hasConfig(): Boolean = when (cfgMode) {
+        TransportMode.SIP -> cfgServer.isNotEmpty()
+        TransportMode.GATEWAY -> cfgGatewayUrl.isNotEmpty() && cfgGatewayToken.isNotEmpty()
+    }
+
     private fun reconnect() {
-        if (stopped || cfgServer.isEmpty()) return
+        if (stopped || !hasConfig()) return
         if (!initializing.compareAndSet(false, true)) {
             Log.i(TAG, "Reconnect skipped — already initializing")
             return
@@ -147,13 +169,13 @@ class GatewayService : Service() {
 
         // Tear down existing client
         orchestrator?.stop()
-        sipClient?.stop()
+        callControl?.stop()
         orchestrator = null
-        sipClient = null
+        callControl = null
 
         thread(name = "gateway-reconnect") {
             try {
-                initSipClient()
+                initCallControl()
             } finally {
                 initializing.set(false)
             }
@@ -198,19 +220,19 @@ class GatewayService : Service() {
     }
 
     private fun startGateway(intent: Intent?) {
-        // Guard: if the gateway is already running (SIP client exists and
+        // Guard: if the gateway is already running (call control exists and
         // we're not in stopped state), don't tear it down and restart.
         // This prevents redundant ACTION_START intents (e.g. from the
         // Activity opening, START_STICKY restart, or BootReceiver) from
         // killing an active SIP registration or call bridge.
-        if (!stopped && sipClient != null) {
+        if (!stopped && callControl != null) {
             Log.i(TAG, "startGateway: already running, skipping restart")
             // Broadcast current state so the Activity picks up the live status
             val state = orchestrator?.bridgeState ?: CallOrchestrator.BridgeState.IDLE
-            val registered = sipClient?.registered == true
+            val registered = callControl?.isReady == true
             val info = when (state) {
                 CallOrchestrator.BridgeState.IDLE ->
-                    if (registered) "SIP registered" else "Connected"
+                    if (registered) callControl?.readyInfo ?: "Connected" else "Connected"
                 else -> state.name
             }
             broadcastStatus(state.name, info)
@@ -219,9 +241,9 @@ class GatewayService : Service() {
 
         // Clean up any existing client before starting a new one
         orchestrator?.stop()
-        sipClient?.stop()
+        callControl?.stop()
         orchestrator = null
-        sipClient = null
+        callControl = null
         stopped = false
 
         // Load call stats from persistent store so counters survive restarts
@@ -233,7 +255,14 @@ class GatewayService : Service() {
         outgoingDurationSec = totals.outDurationSec
         currentCallStart = 0L
 
-        val prefs = getSharedPreferences("gateway", MODE_PRIVATE)
+        val prefs = getSharedPreferences(GatewayPrefs.NAME, MODE_PRIVATE)
+        val mode = TransportModeSelector.selectForStart(
+            intentMode = intent?.getStringExtra(EXTRA_TRANSPORT),
+            savedMode = prefs.getString(GatewayPrefs.KEY_TRANSPORT, null),
+            intentServer = intent?.getStringExtra(EXTRA_SERVER),
+            intentUser = intent?.getStringExtra(EXTRA_USER),
+            hasSavedSipSettings = GatewayPrefs.hasSavedSipSettings(prefs),
+        )
         val server = intent?.getStringExtra(EXTRA_SERVER) ?: prefs.getString("server", "sip.callagent.pro") ?: ""
         val persistedPort = prefs.getInt("port", 5060)
         val port = GatewayStartConfig.resolvePort(
@@ -243,27 +272,48 @@ class GatewayService : Service() {
         )
         val username = intent?.getStringExtra(EXTRA_USER) ?: prefs.getString("user", "") ?: ""
         val password = intent?.getStringExtra(EXTRA_PASS) ?: prefs.getString("pass", "") ?: ""
+        val gatewayUrl = intent?.getStringExtra(EXTRA_GATEWAY_URL)
+            ?: prefs.getString(GatewayPrefs.KEY_GATEWAY_URL, "") ?: ""
+        val gatewayToken = intent?.getStringExtra(EXTRA_GATEWAY_TOKEN)
+            ?: prefs.getString(GatewayPrefs.KEY_GATEWAY_TOKEN, "") ?: ""
 
-        if (server.isEmpty() || username.isEmpty()) {
+        if (mode == TransportMode.SIP && (server.isEmpty() || username.isEmpty())) {
             Log.e(TAG, "Missing SIP configuration")
             broadcastLog("ERROR: Missing server or username")
             broadcastStatus("ERROR", "Missing SIP configuration")
             stopSelf()
             return
         }
+        if (mode == TransportMode.GATEWAY && (gatewayUrl.isEmpty() || gatewayToken.isEmpty())) {
+            Log.e(TAG, "Missing gateway configuration")
+            broadcastLog("ERROR: Missing gateway URL or token")
+            broadcastStatus("ERROR", "Missing gateway configuration")
+            stopSelf()
+            return
+        }
 
         // Save for restart
-        prefs.edit()
-            .putString("server", server)
-            .putInt("port", port)
-            .putString("user", username)
-            .putString("pass", password)
-            .apply()
+        prefs.edit().apply {
+            putString(GatewayPrefs.KEY_TRANSPORT, mode.prefValue)
+            if (mode == TransportMode.SIP) {
+                putString("server", server)
+                putInt("port", port)
+                putString("user", username)
+                putString("pass", password)
+            } else {
+                putString(GatewayPrefs.KEY_GATEWAY_URL, gatewayUrl)
+                putString(GatewayPrefs.KEY_GATEWAY_TOKEN, gatewayToken)
+            }
+        }.apply()
 
+        cfgMode = mode
         cfgServer = server
         cfgPort = port
         cfgUser = username
         cfgPass = password
+        cfgGatewayUrl = gatewayUrl
+        cfgGatewayToken = gatewayToken
+        refreshMobileDataWarning()
 
         notifStatusText = "Connecting"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -289,14 +339,46 @@ class GatewayService : Service() {
                 // Magisk su takes 4+ seconds on first invocation (root server
                 // startup).  Must complete before any calls can arrive.
                 forceAllowRecordAudio()
-                initSipClient()
+                initCallControl()
             } finally {
                 initializing.set(false)
             }
         }
     }
 
-    /** Shared SIP init — called from both startGateway and reconnect threads. */
+    /** Shared init — called from both startGateway and reconnect threads. */
+    private fun initCallControl() {
+        when (cfgMode) {
+            TransportMode.SIP -> initSipClient()
+            TransportMode.GATEWAY -> initGatewayControl()
+        }
+    }
+
+    /** SayHi Gateway: no STUN, no SIP registration — the WebSocket client does its own connecting. */
+    private fun initGatewayControl() {
+        val localIp = getLocalIp()
+        currentLocalIp = localIp
+        broadcastLog("Local IP: $localIp")
+
+        if (stopped) return
+
+        val cc = try {
+            createGatewayCallControl(this, cfgGatewayUrl, cfgGatewayToken)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to create gateway client: ${e.message}", e)
+            broadcastLog("ERROR: Gateway client failed — ${e.message}")
+            broadcastStatus("ERROR", "Gateway client failed: ${e.message}")
+            return
+        }
+        attachCallControl(
+            cc,
+            startedLog = "[v${BuildConfig.VERSION_NAME}] Gateway client started, connecting to " +
+                (Uri.parse(cfgGatewayUrl).host ?: "?"),
+            startedStatus = "Connecting to gateway",
+        )
+    }
+
+    /** Shared SIP init (STUN + SipClient). */
     private fun initSipClient() {
         val localIp = getLocalIp()
         currentLocalIp = localIp
@@ -325,13 +407,23 @@ class GatewayService : Service() {
             localPort = 5060,
             publicIp = publicIp
         )
-        sipClient = sip
 
-        val orch = CallOrchestrator(this, sip)
+        attachCallControl(
+            SipCallControl(sip),
+            startedLog = "[v${BuildConfig.VERSION_NAME}] SIP client started, registering with $cfgServer:$cfgPort",
+            startedStatus = "Registering with $cfgServer",
+        )
+    }
+
+    /** Wire an orchestrator to [cc] and start it (the part of init shared by both transports). */
+    private fun attachCallControl(cc: CallControlTransport, startedLog: String, startedStatus: String) {
+        callControl = cc
+
+        val orch = CallOrchestrator(this, cc)
         orch.listener = object : CallOrchestrator.OrchestratorListener {
             override fun onStateChanged(state: CallOrchestrator.BridgeState, info: String) {
                 Log.i(TAG, "Bridge: $state - $info")
-                val registered = sip.registered
+                val registered = cc.isReady
 
                 // Track online time
                 if (registered && onlineSince == 0L) {
@@ -406,18 +498,18 @@ class GatewayService : Service() {
         orchestrator = orch
         orch.start()
 
-        sip.logListener = { msg -> broadcastLog("SIP: $msg") }
+        cc.logSink = { msg -> broadcastLog("${cc.name}: $msg") }
         GsmCallManager.logCallback = { msg -> broadcastLog("AUDIO: $msg") }
-        sip.onConnectionLost = { reconnect() }
+        cc.onConnectionLost = { reconnect() }
 
         try {
-            sip.start()
-            broadcastLog("[v${BuildConfig.VERSION_NAME}] SIP client started, registering with $cfgServer:$cfgPort")
-            broadcastStatus("STARTING", "Registering with $cfgServer")
+            cc.start()
+            broadcastLog(startedLog)
+            broadcastStatus("STARTING", startedStatus)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to start SIP client: ${e.message}", e)
-            broadcastLog("ERROR: SIP start failed — ${e.message}")
-            broadcastStatus("ERROR", "SIP start failed: ${e.message}")
+            Log.e(TAG, "Failed to start ${cc.name} client: ${e.message}", e)
+            broadcastLog("ERROR: ${cc.name} start failed — ${e.message}")
+            broadcastStatus("ERROR", "${cc.name} start failed: ${e.message}")
         }
     }
 
@@ -426,12 +518,13 @@ class GatewayService : Service() {
     private fun stopGateway() {
         if (stopped) return
         stopped = true
+        refreshMobileDataWarning()
         onlineSince = 0L
         Log.i(TAG, "Stopping gateway")
         orchestrator?.stop()
-        sipClient?.stop()
+        callControl?.stop()
         orchestrator = null
-        sipClient = null
+        callControl = null
         releaseLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -475,20 +568,50 @@ class GatewayService : Service() {
             NotifState.WARN -> R.drawable.ic_notif_warning
             NotifState.ERROR -> R.drawable.ic_notif_cross
         }
-        return Notification.Builder(this, CHANNEL_ID)
+        val builder = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle(statusText)
             .setSmallIcon(icon)
             .setContentIntent(pi)
             .setOngoing(true)
             .setCategory(Notification.CATEGORY_SERVICE)
-            .build()
+        if (mobileDataWarning.isNotEmpty()) builder.setContentText(mobileDataWarning)
+        return builder.build()
             .apply { flags = flags or Notification.FLAG_NO_CLEAR }
     }
 
+    private var lastNotifState = NotifState.WARN
+
     private fun updateNotification(state: NotifState = NotifState.ERROR, statusText: String? = null) {
+        lastNotifState = state
         if (statusText != null) notifStatusText = statusText
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(NOTIFICATION_ID, buildNotification(state))
+    }
+
+    // ── Mobile-data warning ─────────────────────────────
+
+    private fun isOnCellular(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+    }
+
+    /**
+     * GATEWAY mode carries audio over the data connection; on mobile data it can drop while a
+     * GSM call is active.  Keep a warning in the notification and the UI while that applies.
+     */
+    private fun refreshMobileDataWarning() {
+        val warning =
+            if (!stopped && cfgMode == TransportMode.GATEWAY && isOnCellular()) MOBILE_DATA_WARNING else ""
+        if (warning == mobileDataWarning) return
+        mobileDataWarning = warning
+        if (!stopped && callControl != null) updateNotification(lastNotifState)
+        sendBroadcast(Intent(WARNING_ACTION).apply {
+            setPackage(packageName)
+            putExtra("warning", warning)
+        })
     }
 
     // ── Wake / WiFi locks ───────────────────────────────
@@ -525,6 +648,9 @@ class GatewayService : Service() {
             putExtra("in_duration", incomingDurationSec)
             putExtra("out_calls", outgoingCalls)
             putExtra("out_duration", outgoingDurationSec)
+            putExtra("warning", mobileDataWarning)
+            // True only for the "transport is up" IDLE message (SIP: "SIP registered").
+            putExtra("ready_info", callControl?.let { it.isReady && info == it.readyInfo } == true)
         }
         sendBroadcast(intent)
     }
@@ -676,17 +802,26 @@ class GatewayService : Service() {
         const val EXTRA_PORT = "port"
         const val EXTRA_USER = "user"
         const val EXTRA_PASS = "pass"
+        const val EXTRA_TRANSPORT = "transport"
+        const val EXTRA_GATEWAY_URL = "gateway_url"
+        const val EXTRA_GATEWAY_TOKEN = "gateway_token"
         const val EXTRA_NUMBER = "number"
         const val STATUS_ACTION = "com.callagent.gateway.STATUS"
         const val LOG_ACTION = "com.callagent.gateway.LOG"
+        const val WARNING_ACTION = "com.callagent.gateway.WARNING"
+        const val MOBILE_DATA_WARNING =
+            "On mobile data: calls may drop during GSM calls. Use Wi-Fi."
 
-        fun start(context: Context, server: String, port: Int, user: String, pass: String) {
+        fun start(context: Context, settings: GatewaySettings) {
             val intent = Intent(context, GatewayService::class.java).apply {
                 action = ACTION_START
-                putExtra(EXTRA_SERVER, server)
-                putExtra(EXTRA_PORT, port)
-                putExtra(EXTRA_USER, user)
-                putExtra(EXTRA_PASS, pass)
+                putExtra(EXTRA_TRANSPORT, settings.mode.prefValue)
+                putExtra(EXTRA_SERVER, settings.server)
+                putExtra(EXTRA_PORT, settings.port)
+                putExtra(EXTRA_USER, settings.user)
+                putExtra(EXTRA_PASS, settings.pass)
+                putExtra(EXTRA_GATEWAY_URL, settings.gatewayUrl)
+                putExtra(EXTRA_GATEWAY_TOKEN, settings.gatewayToken)
             }
             context.startForegroundService(intent)
         }

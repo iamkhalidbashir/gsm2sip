@@ -3,21 +3,21 @@ package com.callagent.gateway.bridge
 import android.content.Context
 import android.os.Build
 import android.telecom.Call
+import android.telecom.DisconnectCause
 import android.util.Log
 import com.callagent.gateway.BuildConfig
 import com.callagent.gateway.RootShell
 import com.callagent.gateway.gsm.CallAudioSetupPolicy
 import com.callagent.gateway.gsm.GsmCallManager
 import com.callagent.gateway.rtp.PlaybackContentSource
-import com.callagent.gateway.rtp.RtpPacket
+import com.callagent.gateway.rtp.RtpMediaTransport
 import com.callagent.gateway.rtp.RtpSession
-import com.callagent.gateway.sip.SipCall
-import com.callagent.gateway.sip.SipClient
-import java.net.DatagramSocket
-import java.net.InetSocketAddress
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Orchestrates the bidirectional GSM ↔ SIP bridge.
+ * Orchestrates the bidirectional GSM ↔ backend bridge.  Call control (SIP today, the SayHi
+ * Gateway protocol as an alternative) sits behind [CallControlTransport]; the SIP-specific code
+ * lives in [SipCallControl].  Comments below say "SIP" where the flow is SIP's.
  *
  * Two call flows:
  *
@@ -40,8 +40,8 @@ import java.net.InetSocketAddress
  */
 class CallOrchestrator(
     private val context: Context,
-    private val sipClient: SipClient
-) : SipClient.Listener, GsmCallManager.Listener, SipCall.Listener {
+    private val callControl: CallControlTransport
+) : CallControlTransport.Listener, GsmCallManager.Listener {
 
     private val buildExecutionMode = DiallerExecutionMode.select(
         isDebug = BuildConfig.DEBUG,
@@ -55,23 +55,22 @@ class CallOrchestrator(
     private var activeDiallerPlan: DiallerActiveRtpPlan = DiallerActiveRtpPlan.StartNormalSipBridge
     private var activeAudioSetupPolicy: CallAudioSetupPolicy = CallAudioSetupPolicy.Normal
     private var activeRtpSession: RtpSession? = null
-    private var activeSipCall: SipCall? = null
+    @Volatile private var activeCallRef: String? = null
     private var activeGsmCall: Call? = null
-    private val serverInitiatedLifecycle = ServerInitiatedSipToGsmLifecycle<SipCall>()
+
+    /** Identity token for the lifecycle (it compares by reference); one per backend dial request. */
+    private class ServerCall(val callRef: String)
+    @Volatile private var serverCall: ServerCall? = null
+    private val serverInitiatedLifecycle = ServerInitiatedSipToGsmLifecycle<ServerCall>()
+    private val callRefCounter = AtomicInteger()
+    @Volatile private var gsmWasActive = false
+    @Volatile private var ringingReported = false
     @Volatile private var diallerInitiated = false
     @Volatile private var lastStateChangeTime = 0L
 
-    // Pending RTP info: saved when SIP answers before GSM is picked up.
-    // onGsmCallActive reads these to start RTP immediately after GSM pickup.
-    private var pendingRtpAddr: String? = null
-    private var pendingRtpPort: Int = 0
-    private var pendingPayloadType: Int = 0
-    private var pendingLocalRtpPort: Int = 0
-
-    // SIP call retry: if SIP fails while GSM is ringing, retry before giving up.
-    // Transient network issues or socket races can kill the first attempt.
-    private var sipCallRetries = 0
-    private val MAX_SIP_RETRIES = 2
+    // Pending media: set when the backend answers before GSM is picked up.
+    // onGsmCallActive starts media for this call immediately after GSM pickup.
+    private var pendingMediaRef: String? = null
 
     /** Current bridge state */
     @Volatile var bridgeState: BridgeState = BridgeState.IDLE
@@ -97,14 +96,14 @@ class CallOrchestrator(
     }
 
     fun start() {
-        sipClient.listener = this
+        callControl.listener = this
         GsmCallManager.listener = this
         Log.i(TAG, "CallOrchestrator started")
     }
 
     fun stop() {
         tearDown("Orchestrator stopped")
-        sipClient.listener = null
+        callControl.listener = null
         GsmCallManager.listener = null
     }
 
@@ -163,72 +162,80 @@ class CallOrchestrator(
         }, "GSM-Dial-Timeout").start()
     }
 
-    // ── SipClient.Listener ──────────────────────────────
+    // ── CallControlTransport.Listener ───────────────────
 
-    override fun onRegistered() {
-        Log.i(TAG, "SIP registered — ready for calls")
-        if (shouldPublishRegistrationReadiness(bridgeState)) {
-            listener?.onStateChanged(BridgeState.IDLE, "SIP registered")
-        } else {
-            Log.i(TAG, "SIP registered during $bridgeState — preserving active bridge")
+    override fun onConnectionState(state: CallControlTransport.ConnectionState, info: String) {
+        when (state) {
+            CallControlTransport.ConnectionState.CONNECTED,
+            CallControlTransport.ConnectionState.DISCONNECTED -> {
+                if (shouldPublishRegistrationReadiness(bridgeState)) {
+                    listener?.onStateChanged(BridgeState.IDLE, info)
+                } else {
+                    Log.i(TAG, "$info during $bridgeState — preserving active bridge")
+                }
+            }
+            CallControlTransport.ConnectionState.FAILED -> listener?.onError(info)
         }
     }
 
-    override fun onRegistrationFailed() {
-        Log.e(TAG, "SIP registration failed")
-        listener?.onError("SIP registration failed")
-    }
-
-    /** Incoming SIP INVITE from Asterisk */
-    override fun onIncomingCall(call: SipCall) {
-        Log.i(TAG, "Incoming SIP call: ${call.callId}, gsm_forward=${call.gsmForwardNumber}")
-
+    /** Backend asks us to dial a GSM number — this is the OUTBOUND flow trigger */
+    override fun onDialRequest(request: CallControlTransport.DialRequest) {
+        val gsmDestination = request.number
         if (bridgeState != BridgeState.IDLE) {
-            Log.w(TAG, "Busy — rejecting SIP call")
-            call.hangup()
+            Log.w(TAG, "Busy — rejecting dial request")
+            callControl.rejectDial(request.callRef, "busy")
             return
         }
+        Log.i(TAG, "Outbound flow: dialing GSM $gsmDestination")
 
-        val gsmDest = call.gsmForwardNumber
-        if (gsmDest != null) {
-            // OUTBOUND flow: Asterisk wants us to dial a GSM number
-            handleOutboundFlow(call, gsmDest)
-        } else {
-            // Unexpected SIP call without forward header — answer anyway
-            Log.w(TAG, "SIP INVITE without X-GSM-Forward header, answering directly")
-            val rtpPort = allocateRtpPort()
-            call.listener = this
-            call.accept(rtpPort)
-            activeSipCall = call
+        activeCallRef = request.callRef
+        bridgeState = BridgeState.GSM_DIALING
+        listener?.onStateChanged(bridgeState, "Dialing $gsmDestination")
+
+        // Tell the backend we accepted (SIP: 180 Ringing) while GSM dials
+        callControl.acceptDial(request.callRef)
+
+        // Dial via GSM SIM
+        activeAudioSetupPolicy = buildExecutionMode.audioSetupPolicy
+        val call = ServerCall(request.callRef)
+        serverCall = call
+        ringingReported = false
+        serverInitiatedLifecycle.begin(call, activeAudioSetupPolicy)
+        if (!GsmCallManager.makeCall(context, gsmDestination, activeAudioSetupPolicy)) {
+            listener?.onError("Audio isolation failed — call not placed")
+            tearDown("Audio isolation failed")
         }
     }
 
-    /** Handles termination from both SipClient.Listener and SipCall.Listener */
-    override fun onCallTerminated(call: SipCall) {
-        Log.i(TAG, "SIP call terminated: ${call.callId} (bridge=$bridgeState, retries=$sipCallRetries)")
-        serverInitiatedLifecycle.cancel(call)
-        if (call != activeSipCall) return
+    /** Backend ended (or lost) the call; also the offer-timeout path. */
+    override fun onBackendHangup(callRef: String, reason: String) {
+        serverCall?.takeIf { it.callRef == callRef }?.let { serverInitiatedLifecycle.cancel(it) }
+        if (callRef != activeCallRef) return
+        tearDown(reason)
+    }
 
-        // If GSM is still ringing and we haven't exhausted retries, try again.
-        // Transient network issues or socket races can kill the first SIP attempt.
-        if ((bridgeState == BridgeState.SIP_CALLING || bridgeState == BridgeState.SIP_RINGING)
-            && sipCallRetries < MAX_SIP_RETRIES && activeGsmCall != null) {
-            sipCallRetries++
-            Log.w(TAG, "SIP call failed while GSM ringing — retrying ($sipCallRetries/$MAX_SIP_RETRIES)")
-            listener?.onStateChanged(bridgeState, "SIP retry $sipCallRetries/$MAX_SIP_RETRIES")
-            activeSipCall = null
-            sipClient.removeCall(call.callId)
-            // Retry after a short delay to let any transient issue settle
-            Thread({
-                try { Thread.sleep(1000) } catch (_: InterruptedException) { return@Thread }
-                if (bridgeState != BridgeState.SIP_CALLING && bridgeState != BridgeState.SIP_RINGING) return@Thread
-                activeGsmCall?.let { handleInboundFlow(it) }
-                    ?: Log.e(TAG, "SIP retry: GSM call gone, aborting")
-            }, "SIP-Retry-$sipCallRetries").start()
-            return
-        }
+    override fun onOfferRejected(callRef: String, reason: String) {
+        if (callRef != activeCallRef) return
+        Log.w(TAG, "Backend rejected the offered call: $reason")
+        tearDown("Backend rejected call: $reason")
+    }
 
-        tearDown("SIP call ended")
+    override fun isBusy(): Boolean = bridgeState != BridgeState.IDLE
+
+    override fun isOfferPending(): Boolean =
+        (bridgeState == BridgeState.SIP_CALLING || bridgeState == BridgeState.SIP_RINGING) &&
+            activeGsmCall != null
+
+    override fun stateLabel(): String = bridgeState.toString()
+
+    override fun onTransportStatus(info: String) {
+        listener?.onStateChanged(bridgeState, info)
+    }
+
+    override fun onOfferRetry() {
+        if (bridgeState != BridgeState.SIP_CALLING && bridgeState != BridgeState.SIP_RINGING) return
+        activeGsmCall?.let { handleInboundFlow(it) }
+            ?: Log.e(TAG, "SIP retry: GSM call gone, aborting")
     }
 
     // ── GsmCallManager.Listener ─────────────────────────
@@ -243,7 +250,7 @@ class CallOrchestrator(
             return
         }
 
-        sipCallRetries = 0
+        activeCallRef = newCallRef()
         bridgeState = BridgeState.GSM_RINGING
         activeGsmCall = call
         listener?.onStateChanged(bridgeState, "GSM call from $number")
@@ -260,26 +267,26 @@ class CallOrchestrator(
     override fun onGsmCallActive(call: Call) {
         Log.i(TAG, "GSM call active")
         activeGsmCall = call
+        gsmWasActive = true
 
         serverInitiatedLifecycle.takeForGsmActive()?.let { pending ->
             bridgeState = BridgeState.BRIDGED
             listener?.onStateChanged(bridgeState, "Bridged (outbound)")
             Thread({
-                val sipCall = pending.call
+                val dial = pending.call
                 activeAudioSetupPolicy = pending.audioSetupPolicy
-                val rtpPort = allocateRtpPort()
-                sipCall.listener = this
+                // GSM is active: tell the backend (SIP: 200 OK with our SDP).
                 if (!serverInitiatedLifecycle.runIfCurrent(pending) {
-                        sipCall.accept(rtpPort)
+                        callControl.reportCallState(
+                            dial.callRef, CallControlTransport.CallState.ANSWERED,
+                        )
                     }
                 ) return@Thread
 
-                val addr = sipCall.remoteRtpAddress ?: sipClient.serverDomain
-                val port = sipCall.remoteRtpPort
-                val pt = sipCall.negotiatedPayloadType
-                if (port > 0) {
+                val media = callControl.createMedia(dial.callRef)
+                if (media != null) {
                     if (!serverInitiatedLifecycle.isCurrent(pending)) return@Thread
-                    val session = startRtp(rtpPort, addr, port, pt)
+                    val session = startRtp(media)
                     if (!serverInitiatedLifecycle.isCurrent(pending)) {
                         session.stop()
                         if (activeRtpSession === session) activeRtpSession = null
@@ -296,15 +303,12 @@ class CallOrchestrator(
                 // INBOUND flow: GSM answered (triggered from onRtpReady).
                 // SIP agent is ready — start RTP immediately so caller
                 // hears the agent from the first moment.
-                val addr = pendingRtpAddr
-                val port = pendingRtpPort
-                val pt = pendingPayloadType
-                val localPort = pendingLocalRtpPort
-                pendingRtpAddr = null
+                val mediaRef = pendingMediaRef
+                pendingMediaRef = null
 
-                if (addr != null && port > 0) {
+                if (mediaRef != null) {
                     Thread({
-                        startRtp(localPort, addr, port, pt)
+                        if (startMedia(mediaRef) == null) return@Thread
                         // Guard: tearDown may have run while startRtp was blocking
                         // (AudioRecord retries take 30+ seconds on cold boot).
                         // Don't overwrite IDLE — that causes "Busy" on next call.
@@ -340,10 +344,15 @@ class CallOrchestrator(
                                     "payload=${Wave1LoopbackRtpEndpoint.payloadType}",
                             )
                             startRtp(
-                                localPort,
-                                Wave1LoopbackRtpEndpoint.remoteAddress,
-                                Wave1LoopbackRtpEndpoint.remotePort,
-                                Wave1LoopbackRtpEndpoint.payloadType,
+                                CallControlTransport.CallMedia(
+                                    RtpMediaTransport(
+                                        localPort,
+                                        Wave1LoopbackRtpEndpoint.remoteAddress,
+                                        Wave1LoopbackRtpEndpoint.remotePort,
+                                        Wave1LoopbackRtpEndpoint.payloadType,
+                                    ),
+                                    localPort,
+                                ),
                             )
                             if (bridgeState == BridgeState.IDLE || bridgeState == BridgeState.TEARING_DOWN) {
                                 Log.w(TAG, "Wave 1 torn down during RTP setup")
@@ -381,8 +390,21 @@ class CallOrchestrator(
             activeGsmCall = call
         }
 
+        // Backend-initiated dial: tell the backend once that the GSM side is ringing.
+        if (state == Call.STATE_DIALING && !ringingReported && serverCall != null) {
+            ringingReported = true
+            serverCall?.let {
+                callControl.reportCallState(it.callRef, CallControlTransport.CallState.RINGING)
+            }
+        }
+
         if (state == Call.STATE_DISCONNECTED && bridgeState != BridgeState.IDLE) {
-            tearDown("GSM call disconnected")
+            val outcome = classifyGsmEnd(
+                call.details?.disconnectCause?.code,
+                gsmWasActive,
+                backendInitiated = serverCall != null,
+            )
+            tearDown("GSM call disconnected", outcome)
         }
     }
 
@@ -396,22 +418,20 @@ class CallOrchestrator(
         }
     }
 
-    // ── SipCall.Listener ────────────────────────────────
+    // ── Media ready (backend accepted the offered call) ──
 
-    override fun onCallAnswered(call: SipCall) {
-        Log.i(TAG, "SIP call answered: ${call.callId}")
-    }
+    override fun onMediaReady(callRef: String, media: CallControlTransport.MediaReady) {
+        val codecName = media.codec
+        Log.i(TAG, "RTP ready: ${media.description} bridgeState=$bridgeState")
 
-    // onCallTerminated is already implemented above (shared by SipClient.Listener and SipCall.Listener)
-
-    override fun onRtpReady(call: SipCall, remoteRtpAddr: String, remoteRtpPort: Int, payloadType: Int) {
-        val codecName = when (payloadType) {
-            RtpPacket.PT_G722 -> "G.722"
-            RtpPacket.PT_PCMA -> "PCMA"
-            RtpPacket.PT_PCMU -> "PCMU"
-            else -> "PT$payloadType"
+        // Only a late event for a call we already tore down (e.g. a late SIP 200 OK) or a
+        // gateway event for another call.  HEAD surfaced the late-200 case as a UI error
+        // without sending BYE; keep that.
+        if (callRef != activeCallRef) {
+            Log.w(TAG, "onMediaReady ignored — $callRef is not the active call")
+            listener?.onError("RTP ready but bridge state wrong: $bridgeState")
+            return
         }
-        Log.i(TAG, "RTP ready: $remoteRtpAddr:$remoteRtpPort codec=$codecName bridgeState=$bridgeState")
 
         if (bridgeState == BridgeState.SIP_CALLING || bridgeState == BridgeState.SIP_RINGING) {
             // Check if GSM is already active (dialler-initiated calls).
@@ -422,9 +442,8 @@ class CallOrchestrator(
 
             if (gsmAlreadyActive) {
                 Log.i(TAG, "SIP answered (codec=$codecName) — GSM already active, starting RTP now")
-                val localRtpPort = call.localRtpPort
                 Thread({
-                    startRtp(localRtpPort, remoteRtpAddr, remoteRtpPort, payloadType)
+                    if (startMedia(callRef) == null) return@Thread
                     if (bridgeState == BridgeState.IDLE || bridgeState == BridgeState.TEARING_DOWN) {
                         Log.w(TAG, "Bridge torn down during RTP setup — not transitioning to BRIDGED")
                         return@Thread
@@ -434,13 +453,10 @@ class CallOrchestrator(
                     Log.i(TAG, "Dialler bridge established (codec=$codecName)")
                 }, "RTP-Start").start()
             } else {
-                // INBOUND flow: SIP/agent answered — save RTP info and answer GSM.
+                // INBOUND flow: SIP/agent answered — remember the call and answer GSM.
                 // When GSM goes active (onGsmCallActive), RTP starts immediately
                 // so the caller hears the agent from the first moment.
-                pendingRtpAddr = remoteRtpAddr
-                pendingRtpPort = remoteRtpPort
-                pendingPayloadType = payloadType
-                pendingLocalRtpPort = call.localRtpPort
+                pendingMediaRef = callRef
 
                 Log.i(TAG, "SIP answered (codec=$codecName) — answering GSM call now")
                 activeGsmCall?.let { GsmCallManager.answerCall(it) }
@@ -449,8 +465,7 @@ class CallOrchestrator(
         } else if (bridgeState == BridgeState.GSM_ANSWERED) {
             // Edge case: GSM was already answered (e.g. user picked up manually)
             // before SIP was ready.  Start RTP now.
-            val localRtpPort = call.localRtpPort
-            startRtp(localRtpPort, remoteRtpAddr, remoteRtpPort, payloadType)
+            if (startMedia(callRef) == null) return
             bridgeState = BridgeState.BRIDGED
             listener?.onStateChanged(bridgeState, "Bridged (inbound)")
             Log.i(TAG, "Bridge established (codec=$codecName)")
@@ -461,7 +476,7 @@ class CallOrchestrator(
         }
     }
 
-    // ── Inbound flow (GSM → SIP) ───────────────────────
+    // ── Inbound flow (GSM → backend) ────────────────────
 
     private fun handleInboundFlow(gsmCall: Call) {
         val callerNumber = gsmCall.details?.handle?.schemeSpecificPart ?: "unknown"
@@ -470,56 +485,29 @@ class CallOrchestrator(
         bridgeState = BridgeState.SIP_CALLING
         listener?.onStateChanged(bridgeState, "Calling Asterisk for $callerNumber")
 
-        val rtpPort = allocateRtpPort()
-        val sipCall = sipClient.makeCall(
-            targetExtension = sipClient.username, // call our own extension — Asterisk routes to agent
-            localRtpPort = rtpPort,
-            callerIdNumber = callerNumber,
-            callerIdName = callerNumber
+        val callRef = activeCallRef ?: newCallRef().also { activeCallRef = it }
+        callControl.offerIncomingCall(
+            CallControlTransport.IncomingOffer(callRef = callRef, from = callerNumber)
         )
-        sipCall.listener = this
-        activeSipCall = sipCall
-
-        Log.i(TAG, "SIP INVITE sent to Asterisk (caller=$callerNumber, rtp=$rtpPort)")
-
-        // Timeout: if Asterisk doesn't answer within 30s, tear down
-        Thread({
-            Thread.sleep(SIP_CALL_TIMEOUT_MS)
-            if (bridgeState == BridgeState.SIP_CALLING || bridgeState == BridgeState.SIP_RINGING) {
-                Log.w(TAG, "SIP call timeout — Asterisk didn't answer in ${SIP_CALL_TIMEOUT_MS / 1000}s")
-                tearDown("Asterisk not answering")
-            }
-        }, "SIP-Timeout").start()
     }
 
-    // ── Outbound flow (SIP → GSM) ──────────────────────
-
-    private fun handleOutboundFlow(sipCall: SipCall, gsmDestination: String) {
-        Log.i(TAG, "Outbound flow: dialing GSM $gsmDestination")
-
-        bridgeState = BridgeState.GSM_DIALING
-        activeSipCall = sipCall
-        listener?.onStateChanged(bridgeState, "Dialing $gsmDestination")
-
-        // Send 180 Ringing to SIP caller while GSM dials
-        sipCall.originalInvite?.let { invite ->
-            val ringing = com.callagent.gateway.sip.SipBuilder.ringing180(invite, sipCall.localTag)
-            sipClient.sendTo(ringing, sipCall.remoteContactAddress ?: sipClient.serverAddress)
-        }
-
-        // Dial via GSM SIM
-        activeAudioSetupPolicy = buildExecutionMode.audioSetupPolicy
-        serverInitiatedLifecycle.begin(sipCall, activeAudioSetupPolicy)
-        if (!GsmCallManager.makeCall(context, gsmDestination, activeAudioSetupPolicy)) {
-            listener?.onError("Audio isolation failed — call not placed")
-            tearDown("Audio isolation failed")
-        }
-    }
+    private fun newCallRef(): String =
+        "c-${System.currentTimeMillis()}-${callRefCounter.incrementAndGet()}"
 
     // ── RTP ─────────────────────────────────────────────
 
-    private fun startRtp(localPort: Int, remoteAddr: String, remotePort: Int,
-                         payloadType: Int = RtpPacket.PT_PCMA): RtpSession {
+    /** Build the media for [callRef] and start it; null (and tear down) if none is available. */
+    private fun startMedia(callRef: String): RtpSession? {
+        val media = callControl.createMedia(callRef)
+        if (media == null) {
+            Log.e(TAG, "No media available for call $callRef")
+            tearDown("No media available")
+            return null
+        }
+        return startRtp(media)
+    }
+
+    private fun startRtp(media: CallControlTransport.CallMedia): RtpSession {
         // Re-assert RECORD_AUDIO appops SYNCHRONOUSLY before AudioRecord
         // creation.  Must complete before RtpSession.start() so AudioFlinger
         // sees "allow" when the record thread begins reading.  Running async
@@ -534,10 +522,8 @@ class CallOrchestrator(
         }
         val session = RtpSession(
             context,
-            localPort,
-            remoteAddr,
-            remotePort,
-            payloadType,
+            media.sessionId,
+            media.transport,
             playbackContentSource,
             activeAudioSetupPolicy,
         )
@@ -576,7 +562,10 @@ class CallOrchestrator(
     // ── Teardown ────────────────────────────────────────
 
     @Synchronized
-    private fun tearDown(reason: String) {
+    private fun tearDown(
+        reason: String,
+        outcome: CallControlTransport.CallState = CallControlTransport.CallState.ENDED,
+    ) {
         if (bridgeState == BridgeState.IDLE || bridgeState == BridgeState.TEARING_DOWN) return
         bridgeState = BridgeState.TEARING_DOWN
         diallerInitiated = false
@@ -586,15 +575,13 @@ class CallOrchestrator(
             activeRtpSession?.stop()
             activeRtpSession = null
 
-            activeSipCall?.let {
-                try {
-                    if (it.state != SipCall.State.TERMINATED) it.hangup()
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error hanging up SIP: ${e.message}")
-                }
-                sipClient.removeCall(it.callId)
+            try {
+                callControl.endCall(activeCallRef, outcome, reason)
+            } catch (e: Exception) {
+                Log.e(TAG, "Error ending backend call: ${e.message}")
             }
-            activeSipCall = null
+            activeCallRef = null
+            serverCall = null
             serverInitiatedLifecycle.clear()
 
             activeGsmCall?.let { call ->
@@ -609,8 +596,9 @@ class CallOrchestrator(
                 }
             }
             activeGsmCall = null
-            pendingRtpAddr = null
+            pendingMediaRef = null
         } finally {
+            gsmWasActive = false
             GsmCallManager.restorePreparedAudioIfIdle(context)
             activeAudioSetupPolicy = CallAudioSetupPolicy.Normal
             bridgeState = BridgeState.IDLE
@@ -621,22 +609,6 @@ class CallOrchestrator(
     }
 
     // ── Utility ─────────────────────────────────────────
-
-    private fun allocateRtpPort(): Int {
-        // Find a free UDP port in the 30000-40000 range
-        for (port in 30000..40000 step 2) {
-            try {
-                DatagramSocket(null).use { sock ->
-                    sock.reuseAddress = true
-                    sock.bind(InetSocketAddress(port))
-                    return port
-                }
-            } catch (_: Exception) {
-                continue
-            }
-        }
-        throw RuntimeException("No free RTP port available")
-    }
 
     /**
      * Force-allow RECORD_AUDIO via appops using root (Magisk).
@@ -699,18 +671,17 @@ class CallOrchestrator(
         } catch (_: Exception) {}
         activeRtpSession = null
         try {
-            activeSipCall?.let {
-                if (it.state != SipCall.State.TERMINATED) it.hangup()
-                sipClient.removeCall(it.callId)
-            }
+            callControl.endCall(activeCallRef, CallControlTransport.CallState.ENDED, reason)
         } catch (_: Exception) {}
-        activeSipCall = null
+        activeCallRef = null
+        serverCall = null
         serverInitiatedLifecycle.clear()
         try {
             activeGsmCall?.disconnect()
         } catch (_: Exception) {}
         activeGsmCall = null
-        pendingRtpAddr = null
+        pendingMediaRef = null
+        gsmWasActive = false
         diallerInitiated = false
         GsmCallManager.restoreReceiverIsolationVolumeForTeardown()
         GsmCallManager.restorePreparedAudioIfIdle(context)
@@ -725,8 +696,28 @@ class CallOrchestrator(
         internal fun shouldPublishRegistrationReadiness(current: BridgeState): Boolean =
             current == BridgeState.IDLE
 
+        /**
+         * Best-effort terminal classification of a GSM call that ended, from the telecom
+         * disconnect cause.  A call that was ever active, or an inbound call (GSM caller
+         * gave up while ringing), is ENDED; only backend-initiated dials can be BUSY / NO_ANSWER / FAILED.
+         */
+        internal fun classifyGsmEnd(
+            disconnectCauseCode: Int?,
+            wasActive: Boolean,
+            backendInitiated: Boolean,
+        ): CallControlTransport.CallState = when {
+            // Inbound call (the GSM caller hung up while ringing) is ENDED, not a failure.
+            wasActive || !backendInitiated || disconnectCauseCode == null ->
+                CallControlTransport.CallState.ENDED
+            disconnectCauseCode == DisconnectCause.BUSY -> CallControlTransport.CallState.BUSY
+            disconnectCauseCode == DisconnectCause.REMOTE ||
+                disconnectCauseCode == DisconnectCause.MISSED ||
+                disconnectCauseCode == DisconnectCause.CANCELED ||
+                disconnectCauseCode == DisconnectCause.REJECTED -> CallControlTransport.CallState.NO_ANSWER
+            else -> CallControlTransport.CallState.FAILED
+        }
+
         private const val TAG = "CallOrchestrator"
-        private const val SIP_CALL_TIMEOUT_MS = 30_000L
         private const val GSM_DIAL_TIMEOUT_MS = 45_000L
         /** If bridge is non-IDLE for this long, consider it stale */
         private const val STALE_STATE_TIMEOUT_MS = 60_000L

@@ -42,6 +42,7 @@ import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.RadioButton
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -49,8 +50,10 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.callagent.gateway.bridge.TransportMode
 import com.callagent.gateway.service.CallLogEntry
 import com.callagent.gateway.service.CallLogStore
+import com.callagent.gateway.service.GatewayPrefs
 import com.callagent.gateway.service.GatewayService
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -171,6 +174,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private var running = false
+    /** Persistent warning from the service (e.g. mobile data in gateway mode); "" when none. */
+    private var networkWarning = ""
+    private var statusTextBase = ""
     private var gsmCallActive = false
     private var onlineSince = 0L
 
@@ -191,7 +197,8 @@ class MainActivity : AppCompatActivity() {
                 GatewayService.STATUS_ACTION -> {
                     val state = intent.getStringExtra("state") ?: return
                     val info = intent.getStringExtra("info") ?: ""
-                    updateStatus(state, info)
+                    networkWarning = intent.getStringExtra("warning") ?: ""
+                    updateStatus(state, info, intent.getBooleanExtra("ready_info", false))
 
                     val newOnlineSince = intent.getLongExtra("online_since", 0L)
                     if (newOnlineSince != onlineSince) {
@@ -253,6 +260,10 @@ class MainActivity : AppCompatActivity() {
                 GatewayService.LOG_ACTION -> {
                     val msg = intent.getStringExtra("msg") ?: return
                     appendLog(msg)
+                }
+                GatewayService.WARNING_ACTION -> {
+                    networkWarning = intent.getStringExtra("warning") ?: ""
+                    renderStatusText()
                 }
             }
         }
@@ -341,17 +352,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun autoStartGateway() {
         if (running) return
-        val prefs = getSharedPreferences("gateway", MODE_PRIVATE)
+        val prefs = getSharedPreferences(GatewayPrefs.NAME, MODE_PRIVATE)
         if (!prefs.getBoolean("autoconnect", true)) return
-        val server = prefs.getString("server", "") ?: ""
-        val user = prefs.getString("user", "") ?: ""
-        if (server.isEmpty() || user.isEmpty()) return
-        val port = prefs.getInt("port", 5060)
-        val pass = prefs.getString("pass", "") ?: ""
-        GatewayService.start(this, server, port, user, pass)
+        val settings = GatewayPrefs.load(prefs)
+        if (!settings.isComplete) return
+        GatewayService.start(this, settings)
         running = true
         updateToggleButton()
-        appendLog("Auto-starting gateway: $user@$server:$port")
+        appendLog("Auto-starting gateway: ${settings.describe()}")
     }
 
     // ── Tab Navigation ───────────────────────────────────
@@ -397,6 +405,7 @@ class MainActivity : AppCompatActivity() {
         val filter = IntentFilter().apply {
             addAction(GatewayService.STATUS_ACTION)
             addAction(GatewayService.LOG_ACTION)
+            addAction(GatewayService.WARNING_ACTION)
         }
         registerReceiver(statusReceiver, filter, Context.RECEIVER_EXPORTED)
 
@@ -441,37 +450,68 @@ class MainActivity : AppCompatActivity() {
     // ── Config Dialog ────────────────────────────────────
 
     private fun showConfigDialog() {
-        val prefs = getSharedPreferences("gateway", MODE_PRIVATE)
+        val prefs = getSharedPreferences(GatewayPrefs.NAME, MODE_PRIVATE)
         val view = layoutInflater.inflate(R.layout.dialog_config, null)
 
+        val rbGateway = view.findViewById<RadioButton>(R.id.rbGateway)
+        val rbSip = view.findViewById<RadioButton>(R.id.rbSip)
+        val gatewayFields = view.findViewById<View>(R.id.gatewayFields)
+        val sipFields = view.findViewById<View>(R.id.sipFields)
+        val etGatewayUrl = view.findViewById<EditText>(R.id.etGatewayUrl)
+        val etGatewayToken = view.findViewById<EditText>(R.id.etGatewayToken)
         val etServer = view.findViewById<EditText>(R.id.etSipServer)
         val etPort = view.findViewById<EditText>(R.id.etSipPort)
         val etUser = view.findViewById<EditText>(R.id.etSipUser)
         val etPassword = view.findViewById<EditText>(R.id.etSipPassword)
         val cbAutoconnect = view.findViewById<CheckBox>(R.id.cbAutoconnect)
 
+        etGatewayUrl.setText(prefs.getString(GatewayPrefs.KEY_GATEWAY_URL, ""))
+        etGatewayToken.setText(prefs.getString(GatewayPrefs.KEY_GATEWAY_TOKEN, ""))
         etServer.setText(prefs.getString("server", "sip.callagent.pro"))
         etPort.setText(prefs.getInt("port", 5060).toString())
         etUser.setText(prefs.getString("user", ""))
         etPassword.setText(prefs.getString("pass", ""))
         cbAutoconnect.isChecked = prefs.getBoolean("autoconnect", true)
 
+        // Show only the fields of the selected transport.
+        fun showTransport(mode: TransportMode) {
+            gatewayFields.visibility = if (mode == TransportMode.GATEWAY) View.VISIBLE else View.GONE
+            sipFields.visibility = if (mode == TransportMode.SIP) View.VISIBLE else View.GONE
+        }
+        val initialMode = GatewayPrefs.transportMode(prefs)
+        rbGateway.isChecked = initialMode == TransportMode.GATEWAY
+        rbSip.isChecked = initialMode == TransportMode.SIP
+        showTransport(initialMode)
+        rbGateway.setOnClickListener { showTransport(TransportMode.GATEWAY) }
+        rbSip.setOnClickListener { showTransport(TransportMode.SIP) }
+
         AlertDialog.Builder(this)
-            .setTitle("SIP Configuration")
+            .setTitle("Configuration")
             .setView(view)
             .setPositiveButton("Save") { _, _ ->
+                val mode = if (rbSip.isChecked) TransportMode.SIP else TransportMode.GATEWAY
                 val server = etServer.text.toString().trim()
                 val port = etPort.text.toString().trim().toIntOrNull() ?: 5060
                 val user = etUser.text.toString().trim()
                 val pass = etPassword.text.toString().trim()
+                val gatewayUrl = etGatewayUrl.text.toString().trim()
+                val gatewayToken = etGatewayToken.text.toString().trim()
                 prefs.edit()
+                    .putString(GatewayPrefs.KEY_TRANSPORT, mode.prefValue)
+                    .putString(GatewayPrefs.KEY_GATEWAY_URL, gatewayUrl)
+                    .putString(GatewayPrefs.KEY_GATEWAY_TOKEN, gatewayToken)
                     .putString("server", server)
                     .putInt("port", port)
                     .putString("user", user)
                     .putString("pass", pass)
                     .putBoolean("autoconnect", cbAutoconnect.isChecked)
                     .apply()
-                appendLog("Config saved: $user@$server:$port (autoconnect=${cbAutoconnect.isChecked})")
+                val saved = if (mode == TransportMode.SIP) {
+                    "$user@$server:$port"
+                } else {
+                    "gateway ${Uri.parse(gatewayUrl).host ?: "?"}"
+                }
+                appendLog("Config saved: $saved (autoconnect=${cbAutoconnect.isChecked})")
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -1256,23 +1296,23 @@ class MainActivity : AppCompatActivity() {
     // ── Gateway Control ──────────────────────────────────
 
     private fun startGateway() {
-        val prefs = getSharedPreferences("gateway", MODE_PRIVATE)
-        val server = prefs.getString("server", "") ?: ""
-        val port = prefs.getInt("port", 5060)
-        val user = prefs.getString("user", "") ?: ""
-        val pass = prefs.getString("pass", "") ?: ""
+        val prefs = getSharedPreferences(GatewayPrefs.NAME, MODE_PRIVATE)
+        val settings = GatewayPrefs.load(prefs)
 
-        if (server.isEmpty() || user.isEmpty()) {
-            appendLog("ERROR: Open config and set server + username first")
+        if (!settings.isComplete) {
+            appendLog(
+                if (settings.mode == TransportMode.SIP) "ERROR: Open config and set server + username first"
+                else "ERROR: Open config and set gateway URL + token first"
+            )
             return
         }
 
-        GatewayService.start(this, server, port, user, pass)
+        GatewayService.start(this, settings)
 
         running = true
         updateToggleButton()
 
-        appendLog("Starting gateway: $user@$server:$port")
+        appendLog("Starting gateway: ${settings.describe()}")
     }
 
     private fun stopGateway() {
@@ -1291,7 +1331,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateStatus(state: String, info: String) {
+    private fun updateStatus(state: String, info: String, readyInfo: Boolean) {
         val dotColor = when (state) {
             "IDLE" -> "#16A34A"
             "BRIDGED" -> "#16A34A"
@@ -1303,14 +1343,21 @@ class MainActivity : AppCompatActivity() {
         statusDot.backgroundTintList = ColorStateList.valueOf(Color.parseColor(dotColor))
 
         val text = when (state) {
-            "IDLE" -> if (info == "SIP registered") "Registered — Ready" else info
+            "IDLE" -> if (readyInfo) "Registered — Ready" else info
             "BRIDGED" -> "Call active: $info"
             "STOPPED" -> "Stopped"
             "ERROR" -> info
             "STARTING" -> info
             else -> info
         }
-        tvStatusText.text = text
+        statusTextBase = text
+        renderStatusText()
+    }
+
+    /** Status line plus the persistent network warning, if any. */
+    private fun renderStatusText() {
+        tvStatusText.text =
+            if (networkWarning.isEmpty()) statusTextBase else "$statusTextBase\nWarning: $networkWarning"
     }
 
     private fun appendLog(msg: String) {
