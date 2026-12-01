@@ -1,0 +1,349 @@
+package com.callagent.gateway.rtp
+
+import android.util.Log
+import com.callagent.gateway.phonegateway.UlawCodec
+import com.callagent.gateway.phonegateway.GatewayHttp
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
+import org.json.JSONObject
+import java.util.ArrayDeque
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** Wire audio format negotiated in `media_url.audio.format`. */
+enum class WsAudioFormat(val wire: String, val frameBytes: Int) {
+    /** PCM16 little-endian, 8 kHz mono: 320 bytes per 20 ms. */
+    PCM16("pcm16", 320),
+
+    /** G.711 mu-law, 8 kHz mono: 160 bytes per 20 ms. */
+    ULAW("ulaw", 160);
+
+    companion object {
+        fun fromWire(wire: String): WsAudioFormat? = values().firstOrNull { it.wire == wire }
+    }
+}
+
+/**
+ * [MediaTransport] over a Phone Gateway media WebSocket (one per call); see
+ * docs/phone-gateway/plan-v4.2.md, "Media socket".
+ *
+ * Lifecycle choice: [start] only validates and prepares (no network), so a call whose local
+ * audio fails to initialise never opens the media socket.  The socket connects in [beginMedia],
+ * which [RtpSession] calls once local audio is ready and before capture/playback threads run,
+ * so the agent's greeting is not clipped.  [beginMedia] blocks the caller up to [openTimeoutMs]
+ * waiting for the open; if the socket cannot open, the call is failed: [onClosed] is invoked
+ * (asynchronously, via the callback executor) and all send/poll paths become no-ops.
+ *
+ * [onClosed] fires at most once, with a short reason, when the server sends
+ * `{"event":"hangup"}`, the socket closes or fails (no resume), or the open fails.  It does
+ * not fire for a local [stop].  The call layer uses it to hang up the GSM call.
+ *
+ * The [mediaUrl] is opaque (it carries a token) and is never logged.
+ *
+ * Playback buffer: at most [MAX_QUEUE_FRAMES] (5 = 100 ms) 20 ms frames; overflow drops the
+ * oldest.  A new talk spurt (start, after `clear`, after >200 ms of silence) waits until
+ * [PREBUFFER_FRAMES] (3 = 60 ms) are queued, or 60 ms passed since the first, before release.
+ */
+class WsMediaTransport(
+    private val mediaUrl: String,
+    private val format: WsAudioFormat,
+    private val onClosed: (reason: String) -> Unit,
+    private val openTimeoutMs: Long = 5_000,
+    private val socketFactory: (url: String, listener: WebSocketListener) -> WebSocket = defaultFactory(),
+    /** Monotonic ms clock for buffering and pacing. */
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
+    /** Wall clock: [lastReceivedTimeMs] is compared with System.currentTimeMillis() by RtpSession. */
+    private val wallClock: () -> Long = System::currentTimeMillis,
+    /** [onClosed] never runs on the OkHttp reader thread or inline in [beginMedia]. */
+    private val callbackExecutor: Executor = CALLBACKS,
+    private val sleeper: (Long) -> Unit = { Thread.sleep(it) },
+    private val log: (String) -> Unit = { Log.i(TAG, it) },
+) : MediaTransport {
+
+    override val captureSampleRate: Int = SAMPLE_RATE
+    override val playbackSampleRate: Int = SAMPLE_RATE
+
+    @Volatile private var tx = 0L
+    @Volatile private var rx = 0L
+    override val txFrameCount: Long get() = tx
+    override val rxFrameCount: Long get() = rx
+
+    @Volatile private var firstRx = ""
+    @Volatile private var firstTx = ""
+    override val firstRxInfo: String get() = firstRx
+    override val firstTxInfo: String get() = firstTx
+
+    @Volatile private var lastReceived = 0L
+    // While the socket is open, text frames and WS pings keep it alive and agent silence is
+    // normal, so report "now"; a dead socket is detected by OkHttp pings and closes the call.
+    override val lastReceivedTimeMs: Long
+        get() = if (opened && !closedFired.get() && !stopping) wallClock() else lastReceived
+
+    override val playbackQueueSize: Int get() = synchronized(lock) { queue.size }
+
+    @Volatile private var startErrorValue: String? = null
+    override val startError: String? get() = startErrorValue
+
+    @Volatile override var captureLevels: (() -> Pair<Int, Int>)? = null
+
+    private val lock = Object()
+    private val queue = ArrayDeque<ByteArray>()
+    private var buffering = true
+    private var bufferStartMs = 0L
+    private var lastDequeueMs = 0L
+
+    // Reader-thread only: bytes of a partial frame.
+    private var remainder = ByteArray(0)
+
+    @Volatile private var socket: WebSocket? = null
+    @Volatile private var opened = false
+    private val openLatch = CountDownLatch(1)
+    private val closedFired = AtomicBoolean(false)
+    @Volatile private var stopping = false
+
+    override fun start(): Boolean {
+        startErrorValue = null
+        if (mediaUrl.isBlank()) {
+            startErrorValue = "Empty media URL"
+            return false
+        }
+        return true
+    }
+
+    override fun beginMedia(isActive: () -> Boolean) {
+        lastReceived = wallClock()
+        try {
+            socket = socketFactory(mediaUrl, listener)
+        } catch (e: Exception) {
+            fail("media_open_failed")
+            return
+        }
+        if (stopping) { // stop() raced with the connect: close what we just opened
+            socket?.cancel()
+            return
+        }
+        val ok = try {
+            openLatch.await(openTimeoutMs, TimeUnit.MILLISECONDS) && opened
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!ok) {
+            log("media: socket did not open")
+            socket?.cancel()
+            fail("media_open_failed")
+            return
+        }
+        lastReceived = wallClock()
+    }
+
+    override fun stop() {
+        stopping = true
+        openLatch.countDown()
+        socket?.close(1000, "call ended")
+        socket = null
+        synchronized(lock) {
+            queue.clear()
+            lock.notifyAll()
+        }
+    }
+
+    override fun sendPcmFrame(pcm: ByteArray, length: Int, sampleRate: Int) {
+        val ws = socket ?: return
+        if (!opened || closedFired.get()) return
+        val src = if (length == pcm.size) pcm else pcm.copyOf(length)
+        val pcm8k = when (sampleRate) {
+            SAMPLE_RATE -> src
+            16000 -> Pcm16Resample.downsample16kTo8k(src)
+            else -> return
+        }
+        sendFrame(ws, toWire(pcm8k))
+    }
+
+    override fun sendSilence(durationMs: Long, isActive: () -> Boolean) {
+        val silence = silenceFrame(format)
+        val startMs = clock()
+        var n = 0L
+        while (clock() - startMs < durationMs && isActive() && !closedFired.get() && !stopping) {
+            val ws = socket ?: return
+            if (!opened) return
+            sendFrame(ws, silence)
+            n++
+            val wait = startMs + n * FRAME_MS - clock()
+            if (wait > 0) sleeper(wait)
+        }
+    }
+
+    override fun pollPlaybackPcm(timeoutMs: Long): ByteArray? {
+        var result: ByteArray? = null
+        synchronized(lock) {
+            val deadline = clock() + timeoutMs
+            while (true) {
+                val now = clock()
+                if (queue.isNotEmpty()) {
+                    val prebufferLeft = bufferStartMs + PREBUFFER_MAX_WAIT_MS - now
+                    if (buffering && queue.size < PREBUFFER_FRAMES && prebufferLeft > 0) {
+                        val wait = minOf(deadline - now, prebufferLeft)
+                        if (wait <= 0) break
+                        lock.wait(wait)
+                        continue
+                    }
+                    buffering = false
+                    lastDequeueMs = now
+                    result = queue.pollFirst()
+                    break
+                }
+                if (!buffering && now - lastDequeueMs > TALK_SPURT_GAP_MS) buffering = true
+                val remaining = deadline - now
+                if (remaining <= 0 || stopping) break
+                lock.wait(remaining)
+            }
+        }
+        return result
+    }
+
+    override fun trimPlaybackQueue(max: Int) {
+        synchronized(lock) {
+            while (queue.size > max) queue.pollFirst()
+        }
+    }
+
+    // ---- socket events (OkHttp reader thread; internal for tests) ---------
+
+    internal fun handleOpen() {
+        opened = true
+        openLatch.countDown()
+    }
+
+    internal fun handleBinary(bytes: ByteArray) {
+        if (closedFired.get()) return
+        lastReceived = wallClock()
+        if (firstRx.isEmpty()) firstRx = "format=${format.wire} chunk=${bytes.size}"
+        val data = if (remainder.isEmpty()) bytes else remainder + bytes
+        val fb = format.frameBytes
+        var offset = 0
+        while (data.size - offset >= fb) {
+            enqueueFrame(toPcm(data.copyOfRange(offset, offset + fb)))
+            offset += fb
+        }
+        remainder = if (offset < data.size) data.copyOfRange(offset, data.size) else ByteArray(0)
+    }
+
+    internal fun handleText(text: String) {
+        val event = try {
+            JSONObject(text).optString("event", "")
+        } catch (e: Exception) {
+            return
+        }
+        when (event) {
+            "clear" -> flushPlayback()
+            "hangup" -> {
+                fail("server_hangup")
+                socket?.close(1000, "hangup")
+            }
+        }
+    }
+
+    internal fun handleClosed(code: Int) {
+        openLatch.countDown()
+        if (!stopping) fail("media_closed_$code")
+    }
+
+    internal fun handleFailure(t: Throwable) {
+        openLatch.countDown()
+        // Class name only: exception messages can embed the URL.
+        if (!stopping) fail("media_failure_${t.javaClass.simpleName}")
+    }
+
+    // ---- internals --------------------------------------------------------
+
+    private fun flushPlayback() {
+        remainder = ByteArray(0)
+        synchronized(lock) {
+            queue.clear()
+            buffering = true
+        }
+    }
+
+    private fun enqueueFrame(pcm: ByteArray) {
+        synchronized(lock) {
+            if (queue.isEmpty()) bufferStartMs = clock()
+            if (queue.size >= MAX_QUEUE_FRAMES) queue.pollFirst()
+            queue.addLast(pcm)
+            rx++
+            lock.notifyAll()
+        }
+    }
+
+    /** 20 ms PCM16 8 kHz to the wire format, padded/truncated to exactly one frame. */
+    private fun toWire(pcm8k: ByteArray): ByteArray {
+        val wire = if (format == WsAudioFormat.ULAW) UlawCodec.encode(pcm8k) else pcm8k
+        return if (wire.size == format.frameBytes) wire else wire.copyOf(format.frameBytes)
+    }
+
+    private fun toPcm(frame: ByteArray): ByteArray =
+        if (format == WsAudioFormat.ULAW) UlawCodec.decode(frame) else frame
+
+    private fun sendFrame(ws: WebSocket, frame: ByteArray) {
+        if (ws.queueSize() > MAX_SEND_QUEUE_FRAMES * format.frameBytes) return // consumer is stalled: drop, stay real-time
+        if (ws.send(frame.toByteString())) {
+            if (tx == 0L) firstTx = "format=${format.wire} len=${frame.size}"
+            tx++
+        }
+    }
+
+    private fun fail(reason: String) {
+        if (stopping) return // local stop: not a remote close
+        if (closedFired.compareAndSet(false, true)) {
+            log("media: closed ($reason)")
+            openLatch.countDown()
+            try {
+                callbackExecutor.execute { onClosed(reason) }
+            } catch (_: RejectedExecutionException) {
+            }
+        }
+    }
+
+    private val listener = object : WebSocketListener() {
+        override fun onOpen(webSocket: WebSocket, response: Response) = handleOpen()
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) = handleBinary(bytes.toByteArray())
+        override fun onMessage(webSocket: WebSocket, text: String) = handleText(text)
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            webSocket.close(1000, null)
+        }
+
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = handleClosed(code)
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = handleFailure(t)
+    }
+
+    companion object {
+        private const val TAG = "WsMediaTransport"
+        const val SAMPLE_RATE = 8000
+        const val FRAME_MS = 20L
+        const val MAX_QUEUE_FRAMES = 5
+        const val PREBUFFER_FRAMES = 3
+        private const val PREBUFFER_MAX_WAIT_MS = 60L
+        private const val TALK_SPURT_GAP_MS = 200L
+        private const val MAX_SEND_QUEUE_FRAMES = 32L
+
+        private val CALLBACKS: Executor = Executors.newCachedThreadPool { r ->
+            Thread(r, "ws-media-callback").apply { isDaemon = true }
+        }
+
+        internal fun silenceFrame(format: WsAudioFormat): ByteArray = when (format) {
+            WsAudioFormat.PCM16 -> ByteArray(format.frameBytes)
+            WsAudioFormat.ULAW -> ByteArray(format.frameBytes) { 0xFF.toByte() }
+        }
+
+        private fun defaultFactory(): (String, WebSocketListener) -> WebSocket =
+            { url, l -> GatewayHttp.mediaClient.newWebSocket(Request.Builder().url(url).build(), l) }
+    }
+}
