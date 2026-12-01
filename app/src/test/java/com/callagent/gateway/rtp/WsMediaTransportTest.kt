@@ -245,6 +245,31 @@ class WsMediaTransportTest {
     }
 
     @Test
+    fun sendSilenceBeforeTheSocketIsOpenKeepsPacingInsteadOfReturningAtOnce() {
+        val h = Harness(WsAudioFormat.PCM16)
+        assertTrue(h.transport.start()) // no beginMedia: no socket yet
+        val startedAt = h.now
+
+        h.transport.sendSilence(100) { true }
+
+        assertEquals(0, h.socket.binary.size)
+        assertEquals(100L, h.now - startedAt) // slept 5 x 20 ms through the injected sleeper
+    }
+
+    @Test
+    fun sendSilenceAfterCloseAlsoPacesAndSendsNothing() {
+        val h = Harness(WsAudioFormat.PCM16)
+        h.open()
+        h.transport.handleClosed(1006)
+        val startedAt = h.now
+
+        h.transport.sendSilence(60) { true }
+
+        assertEquals(0, h.socket.binary.size)
+        assertEquals(60L, h.now - startedAt)
+    }
+
+    @Test
     fun stalledSocketDropsFramesInsteadOfQueueingForever() {
         val h = Harness(WsAudioFormat.PCM16)
         h.open()

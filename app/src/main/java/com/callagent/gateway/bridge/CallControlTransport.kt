@@ -37,11 +37,27 @@ interface CallControlTransport {
     /** True while registered / connected and able to take calls. */
     val isReady: Boolean
 
+    /**
+     * Capability: [reportCallState] with ANSWERED must not run under the orchestrator's
+     * lifecycle lock (it may do I/O).  The orchestrator then calls it unlocked and re-checks the
+     * call is still current afterwards.  SIP keeps false (200 OK is sent under the lock, as before).
+     */
+    val answerOutsideLifecycleLock: Boolean get() = false
+
+    /**
+     * Capability: [Listener] callbacks arrive on a transport-owned thread that must not be
+     * blocked, so the orchestrator starts media on a worker thread instead of inline.
+     */
+    val startMediaOnWorker: Boolean get() = false
+
     /** Transport diagnostics forwarded to the UI log (no secrets, no media URLs). */
     var logSink: ((String) -> Unit)?
 
     /** Invoked when the link looks dead and the service should rebuild it. */
     var onConnectionLost: (() -> Unit)?
+
+    /** The device network came (back) up.  Transports may reconnect early; SIP ignores it. */
+    fun onNetworkAvailable() {}
 
     /** Connect / register.  Non-blocking.  Throws on immediate failure. */
     fun start()

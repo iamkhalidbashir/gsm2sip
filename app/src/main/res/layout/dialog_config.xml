@@ -84,6 +84,48 @@
             android:layout_marginTop="4dp"
             android:inputType="textPassword"
             android:importantForAutofill="no" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Line ID"
+            android:textStyle="bold"
+            android:textColor="@color/text_label"
+            android:layout_marginTop="12dp" />
+
+        <EditText
+            android:id="@+id/etGatewayLineId"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="sim1"
+            android:textColor="@color/text_primary"
+            android:textColorHint="@color/text_hint"
+            android:background="@drawable/input_bg"
+            android:padding="10dp"
+            android:layout_marginTop="4dp"
+            android:inputType="text"
+            android:importantForAutofill="no" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Line number (optional)"
+            android:textStyle="bold"
+            android:textColor="@color/text_label"
+            android:layout_marginTop="12dp" />
+
+        <EditText
+            android:id="@+id/etGatewayLineNumber"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="+15551234567"
+            android:textColor="@color/text_primary"
+            android:textColorHint="@color/text_hint"
+            android:background="@drawable/input_bg"
+            android:padding="10dp"
+            android:layout_marginTop="4dp"
+            android:inputType="phone"
+            android:importantForAutofill="no" />
     </LinearLayout>
 
     <!-- SIP fields (shown when transport = sip) -->

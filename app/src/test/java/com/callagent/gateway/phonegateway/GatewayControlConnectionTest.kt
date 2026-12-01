@@ -182,6 +182,44 @@ class GatewayControlConnectionTest {
     }
 
     @Test
+    fun reconnectNowReplacesTheSocketAtOnceAndResetsBackoff() {
+        val e = Env()
+        e.conn.start()
+        e.open()
+        e.welcome()
+        val oldListener = e.lastListener
+        val oldSocket = e.last
+
+        e.conn.reconnectNow()
+
+        assertTrue(oldSocket.cancelled)
+        assertEquals(2, e.sockets.size)
+        assertEquals(GatewayConnectionState.CONNECTING, e.state)
+        // Late callbacks from the dropped socket do not disturb the new attempt.
+        oldListener.onClosed(oldSocket, 1006, "late")
+        assertEquals(GatewayConnectionState.CONNECTING, e.state)
+        assertEquals(2, e.sockets.size)
+    }
+
+    @Test
+    fun reconnectNowIsNoOpWhileConnectingBeforeStartAndAfterStop() {
+        val e = Env()
+        e.conn.reconnectNow() // before start
+        assertEquals(0, e.sockets.size)
+
+        e.conn.start() // CONNECTING
+        e.conn.reconnectNow()
+        assertEquals(1, e.sockets.size)
+
+        e.open()
+        e.welcome()
+        e.conn.stop()
+        e.conn.reconnectNow()
+        assertEquals(1, e.sockets.size)
+        assertEquals(GatewayConnectionState.STOPPED, e.state)
+    }
+
+    @Test
     fun staleCallbacksFromOldSocketAreIgnored() {
         val e = Env()
         e.conn.start()

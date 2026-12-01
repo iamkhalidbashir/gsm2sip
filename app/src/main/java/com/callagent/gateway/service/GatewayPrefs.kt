@@ -2,6 +2,7 @@ package com.callagent.gateway.service
 
 import android.content.SharedPreferences
 import android.net.Uri
+import com.callagent.gateway.bridge.DEFAULT_LINE_ID
 import com.callagent.gateway.bridge.TransportMode
 import com.callagent.gateway.bridge.TransportModeSelector
 
@@ -14,6 +15,8 @@ data class GatewaySettings(
     val pass: String,
     val gatewayUrl: String,
     val gatewayToken: String,
+    val lineId: String = DEFAULT_LINE_ID,
+    val lineNumber: String? = null,
 ) {
     val isComplete: Boolean
         get() = when (mode) {
@@ -33,6 +36,8 @@ object GatewayPrefs {
     const val KEY_TRANSPORT = "transport"
     const val KEY_GATEWAY_URL = "gateway_url"
     const val KEY_GATEWAY_TOKEN = "gateway_token"
+    const val KEY_GATEWAY_LINE_ID = "gateway_line_id"
+    const val KEY_GATEWAY_LINE_NUMBER = "gateway_line_number"
 
     fun hasSipSettings(server: String?, user: String?): Boolean =
         !server.isNullOrEmpty() && !user.isNullOrEmpty()
@@ -51,5 +56,8 @@ object GatewayPrefs {
         pass = prefs.getString("pass", "") ?: "",
         gatewayUrl = prefs.getString(KEY_GATEWAY_URL, "") ?: "",
         gatewayToken = prefs.getString(KEY_GATEWAY_TOKEN, "") ?: "",
+        lineId = prefs.getString(KEY_GATEWAY_LINE_ID, null)?.trim().takeUnless { it.isNullOrEmpty() }
+            ?: DEFAULT_LINE_ID,
+        lineNumber = prefs.getString(KEY_GATEWAY_LINE_NUMBER, null)?.trim().takeUnless { it.isNullOrEmpty() },
     )
 }

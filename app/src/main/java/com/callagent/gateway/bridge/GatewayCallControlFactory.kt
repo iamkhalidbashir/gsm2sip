@@ -1,52 +1,63 @@
 package com.callagent.gateway.bridge
 
 import android.content.Context
-import android.util.Log
-
-private const val TAG = "GatewayCallControl"
+import com.callagent.gateway.BuildConfig
+import com.callagent.gateway.phonegateway.ActiveCall
+import com.callagent.gateway.phonegateway.ClientInfo
+import com.callagent.gateway.phonegateway.ClientMessage
+import com.callagent.gateway.phonegateway.GatewayConnectionState
+import com.callagent.gateway.phonegateway.GatewayControlConfig
+import com.callagent.gateway.phonegateway.GatewayControlConnection
+import com.callagent.gateway.phonegateway.GatewayControlListener
+import com.callagent.gateway.phonegateway.GatewayScheduler
+import com.callagent.gateway.phonegateway.HelloLine
 
 /**
- * Single hook where the SayHi Gateway call-control implementation is plugged in.
- * TODO(step3): replace the stub with the real WebSocket control client.
+ * The single hook GatewayService uses to get the SayHi Gateway backend.  [url] is the control
+ * socket URL (wss://.../api/v1/telephony/ws/gateway/control); [token] is never logged.
+ * An invalid URL surfaces as an exception from [CallControlTransport.start].
  */
-fun createGatewayCallControl(context: Context, url: String, token: String): CallControlTransport {
-    Log.e(TAG, "TODO(step3): gateway call control not implemented yet; using error stub")
-    return UnimplementedGatewayCallControl()
-}
+@Suppress("UNUSED_PARAMETER")
+fun createGatewayCallControl(
+    context: Context,
+    url: String,
+    token: String,
+    lineId: String = DEFAULT_LINE_ID,
+    lineNumber: String? = null,
+): CallControlTransport = GatewayCallControl(
+    lineId = lineId,
+    lineNumber = lineNumber,
+    linkFactory = GatewayLinkFactory { lines, activeCalls, listener, scheduler ->
+        RealGatewayLink(url, token, lines, activeCalls, listener, scheduler)
+    },
+)
 
-/** Reports an error state on start and refuses every call.  Never ready. */
-private class UnimplementedGatewayCallControl : CallControlTransport {
-    override val name = "GATEWAY"
-    override val readyInfo = "Gateway connected"
-    override var listener: CallControlTransport.Listener? = null
-    override val isReady = false
-    override var logSink: ((String) -> Unit)? = null
-    override var onConnectionLost: (() -> Unit)? = null
+const val DEFAULT_LINE_ID = "sim1"
 
-    override fun start() {
-        val msg = "Gateway transport not implemented yet (TODO(step3))"
-        Log.e(TAG, msg)
-        logSink?.invoke(msg)
-        listener?.onConnectionState(CallControlTransport.ConnectionState.FAILED, msg)
-    }
+/** [GatewayLink] backed by a real [GatewayControlConnection]. */
+private class RealGatewayLink(
+    url: String,
+    token: String,
+    lines: () -> List<HelloLine>,
+    activeCalls: () -> List<ActiveCall>,
+    listener: GatewayControlListener,
+    scheduler: GatewayScheduler,
+) : GatewayLink {
+    private val connection = GatewayControlConnection(
+        config = GatewayControlConfig(
+            url = url,
+            token = token,
+            client = ClientInfo("callagent-gateway", BuildConfig.VERSION_NAME),
+            lines = lines,
+            activeCalls = activeCalls,
+        ),
+        listener = listener,
+        scheduler = scheduler,
+    )
 
-    override fun stop() {}
-
-    override fun offerIncomingCall(offer: CallControlTransport.IncomingOffer) {
-        listener?.onOfferRejected(offer.callRef, "not_ready")
-    }
-
-    override fun acceptDial(callRef: String) {}
-    override fun rejectDial(callRef: String, reason: String) {}
-    override fun reportCallState(
-        callRef: String,
-        state: CallControlTransport.CallState,
-        reason: String?,
-    ) {}
-    override fun endCall(
-        callRef: String?,
-        outcome: CallControlTransport.CallState,
-        reason: String,
-    ) {}
-    override fun createMedia(callRef: String): CallControlTransport.CallMedia? = null
+    override val isReady: Boolean get() = connection.state == GatewayConnectionState.READY
+    override fun start() = connection.start()
+    override fun stop() = connection.stop()
+    override fun reconnectNow() = connection.reconnectNow()
+    override fun send(message: ClientMessage): Boolean = connection.send(message)
 }

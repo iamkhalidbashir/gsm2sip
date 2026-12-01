@@ -37,8 +37,8 @@ enum class WsAudioFormat(val wire: String, val frameBytes: Int) {
  *
  * Lifecycle choice: [start] only validates and prepares (no network), so a call whose local
  * audio fails to initialise never opens the media socket.  The socket connects in [beginMedia],
- * which [RtpSession] calls once local audio is ready and before capture/playback threads run,
- * so the agent's greeting is not clipped.  [beginMedia] blocks the caller up to [openTimeoutMs]
+ * which [RtpSession] calls (see [connectAfterPlaybackReady]) once the playback / injection path
+ * is up, so the agent's greeting is not clipped.  Capture frames before then are dropped.  [beginMedia] blocks the caller up to [openTimeoutMs]
  * waiting for the open; if the socket cannot open, the call is failed: [onClosed] is invoked
  * (asynchronously, via the callback executor) and all send/poll paths become no-ops.
  *
@@ -111,6 +111,7 @@ class WsMediaTransport(
 
     override fun start(): Boolean {
         startErrorValue = null
+        lastReceived = wallClock()
         if (mediaUrl.isBlank()) {
             startErrorValue = "Empty media URL"
             return false
@@ -118,17 +119,20 @@ class WsMediaTransport(
         return true
     }
 
-    override fun beginMedia(isActive: () -> Boolean) {
+    // Connect only once RtpSession has the playback path up (see MediaTransport).
+    override val connectAfterPlaybackReady: Boolean get() = true
+
+    override fun beginMedia(isActive: () -> Boolean): Boolean {
         lastReceived = wallClock()
         try {
             socket = socketFactory(mediaUrl, listener)
         } catch (e: Exception) {
             fail("media_open_failed")
-            return
+            return false
         }
         if (stopping) { // stop() raced with the connect: close what we just opened
             socket?.cancel()
-            return
+            return true
         }
         val ok = try {
             openLatch.await(openTimeoutMs, TimeUnit.MILLISECONDS) && opened
@@ -140,9 +144,10 @@ class WsMediaTransport(
             log("media: socket did not open")
             socket?.cancel()
             fail("media_open_failed")
-            return
+            return false
         }
         lastReceived = wallClock()
+        return true
     }
 
     override fun stop() {
@@ -171,13 +176,20 @@ class WsMediaTransport(
     override fun sendSilence(durationMs: Long, isActive: () -> Boolean) {
         val silence = silenceFrame(format)
         val startMs = clock()
-        var n = 0L
-        while (clock() - startMs < durationMs && isActive() && !closedFired.get() && !stopping) {
-            val ws = socket ?: return
-            if (!opened) return
-            sendFrame(ws, silence)
-            n++
-            val wait = startMs + n * FRAME_MS - clock()
+        var next = startMs
+        while (clock() - startMs < durationMs && isActive() && !stopping) {
+            val ws = socket
+            val wait: Long
+            if (ws != null && opened && !closedFired.get()) {
+                sendFrame(ws, silence)
+                next += FRAME_MS
+                wait = next - clock()
+            } else {
+                // Not (yet) open, or closed: keep the caller's pacing instead of returning at
+                // once, otherwise the callers' `while (running) sendSilence(..)` loops spin.
+                next = clock() + FRAME_MS
+                wait = FRAME_MS
+            }
             if (wait > 0) sleeper(wait)
         }
     }

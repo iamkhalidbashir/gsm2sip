@@ -91,7 +91,7 @@ class RtpMediaTransport(
         return true
     }
 
-    override fun beginMedia(isActive: () -> Boolean) {
+    override fun beginMedia(isActive: () -> Boolean): Boolean {
         sessionActive = isActive
 
         // Send initial RTP keepalive to punch NAT pinhole before audio starts
@@ -110,6 +110,7 @@ class RtpMediaTransport(
 
         lastRtpReceivedTime = System.currentTimeMillis()
         Thread({ receiveLoop() }, "RTP-Recv-$localPort").start()
+        return true
     }
 
     override fun stop() {

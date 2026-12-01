@@ -35,6 +35,14 @@ interface MediaTransport {
     val startError: String?
 
     /**
+     * When false (RTP) [RtpSession] calls [beginMedia] before its capture/playback threads
+     * start.  When true (gateway media socket) it calls [beginMedia] only once the playback /
+     * injection path is ready, so the peer's first audio is not played into a path that is not
+     * up yet.  Capture frames sent before then are dropped by the transport.
+     */
+    val connectAfterPlaybackReady: Boolean get() = false
+
+    /**
      * Optional diagnostics hook: supplies (rawCaptureRms, captureRms) for transport
      * logging.  Transports that do not log capture levels ignore it.
      */
@@ -49,12 +57,14 @@ interface MediaTransport {
     fun start(): Boolean
 
     /**
-     * Called once after local audio is initialised and before the capture/playback
-     * threads start: open the media path (RTP: NAT punch; gateway: connect the media
-     * socket), reset [lastReceivedTimeMs] and begin receiving.  [isActive] reports
-     * whether the owning session is running.
+     * Called once after local audio is initialised.  Open the media path (RTP: NAT punch;
+     * gateway: connect the media socket), reset [lastReceivedTimeMs] and begin receiving.
+     * When [connectAfterPlaybackReady] is false it runs before the capture / playback threads
+     * start; when true, once the playback path is ready (the threads are already running).
+     * [isActive] reports whether the owning session is running.  Returns false if the media path could not be
+     * opened; the session then stops and reports an error.
      */
-    fun beginMedia(isActive: () -> Boolean)
+    fun beginMedia(isActive: () -> Boolean): Boolean
 
     fun stop()
 

@@ -203,7 +203,7 @@ class CallOrchestrator(
         serverInitiatedLifecycle.begin(call, activeAudioSetupPolicy)
         if (!GsmCallManager.makeCall(context, gsmDestination, activeAudioSetupPolicy)) {
             listener?.onError("Audio isolation failed — call not placed")
-            tearDown("Audio isolation failed")
+            tearDown("Audio isolation failed", CallControlTransport.CallState.FAILED)
         }
     }
 
@@ -276,7 +276,12 @@ class CallOrchestrator(
                 val dial = pending.call
                 activeAudioSetupPolicy = pending.audioSetupPolicy
                 // GSM is active: tell the backend (SIP: 200 OK with our SDP).
-                if (!serverInitiatedLifecycle.runIfCurrent(pending) {
+                if (callControl.answerOutsideLifecycleLock) {
+                    // Gateway: the report may do I/O, so don't hold the lifecycle lock.
+                    if (!serverInitiatedLifecycle.isCurrent(pending)) return@Thread
+                    callControl.reportCallState(dial.callRef, CallControlTransport.CallState.ANSWERED)
+                    if (!serverInitiatedLifecycle.isCurrent(pending)) return@Thread
+                } else if (!serverInitiatedLifecycle.runIfCurrent(pending) {
                         callControl.reportCallState(
                             dial.callRef, CallControlTransport.CallState.ANSWERED,
                         )
@@ -414,7 +419,11 @@ class CallOrchestrator(
         // but activeGsmCall was never set (call failed before going ACTIVE)
         if (call == activeGsmCall ||
             (activeGsmCall == null && bridgeState != BridgeState.IDLE)) {
-            tearDown("GSM call ended")
+            // onGsmCallEnded can arrive before the DISCONNECTED state change, so classify here too.
+            tearDown(
+                "GSM call ended",
+                classifyGsmEnd(call.details?.disconnectCause?.code, gsmWasActive, serverCall != null),
+            )
         }
     }
 
@@ -465,6 +474,17 @@ class CallOrchestrator(
         } else if (bridgeState == BridgeState.GSM_ANSWERED) {
             // Edge case: GSM was already answered (e.g. user picked up manually)
             // before SIP was ready.  Start RTP now.
+            if (callControl.startMediaOnWorker) {
+                // Don't block the transport's callback thread with audio setup.
+                Thread({
+                    if (startMedia(callRef) == null) return@Thread
+                    if (bridgeState == BridgeState.IDLE || bridgeState == BridgeState.TEARING_DOWN) return@Thread
+                    bridgeState = BridgeState.BRIDGED
+                    listener?.onStateChanged(bridgeState, "Bridged (inbound)")
+                    Log.i(TAG, "Bridge established (codec=$codecName)")
+                }, "RTP-Start").start()
+                return
+            }
             if (startMedia(callRef) == null) return
             bridgeState = BridgeState.BRIDGED
             listener?.onStateChanged(bridgeState, "Bridged (inbound)")

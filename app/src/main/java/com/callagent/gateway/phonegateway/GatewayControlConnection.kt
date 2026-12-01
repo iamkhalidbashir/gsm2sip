@@ -163,6 +163,29 @@ class GatewayControlConnection(
         scheduler.post(guarded { terminal("stopped") })
     }
 
+    /**
+     * The device network came back: drop the current socket (it may be half-open) and connect
+     * at once with a fresh backoff.  No-op before [start], after a terminal state, or while a
+     * connection attempt is already in progress.
+     */
+    fun reconnectNow() {
+        if (!startRequested.get() || stopRequested.get()) return
+        scheduler.post(guarded {
+            if (stopped || state == GatewayConnectionState.CONNECTING) return@guarded
+            generation++ // callbacks from the old socket become stale
+            reconnectTask?.cancel()
+            tickTask?.cancel()
+            watchdogTask?.cancel()
+            try {
+                socket?.cancel()
+            } catch (_: Exception) {
+            }
+            socket = null
+            backoff.reset()
+            connect()
+        })
+    }
+
     /** Thread-safe.  False unless READY (after welcome) and the socket accepted the frame. */
     fun send(message: ClientMessage): Boolean {
         if (state != GatewayConnectionState.READY) return false

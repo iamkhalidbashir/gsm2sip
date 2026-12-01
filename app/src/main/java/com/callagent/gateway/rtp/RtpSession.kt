@@ -72,6 +72,8 @@ class RtpSession(
     private val initialIncallMusicReady = CountDownLatch(1)
     private val delayedIncallMusicReady = CountDownLatch(1)
 
+    private val MEDIA_BEGIN_WAIT_SECONDS = 10L
+
     // RTP inactivity tracking (last-receive time is kept by the transport)
     private val RTP_TIMEOUT_MS = 30_000L  // 30 seconds with no RTP = dead call
 
@@ -140,12 +142,39 @@ class RtpSession(
 
         // Transport opens the media path (RTP: NAT punch burst), resets the
         // receive clock and starts its receive thread.
-        transport.beginMedia { running.get() }
+        val beginTiming = MediaBeginTiming.select(transport.connectAfterPlaybackReady)
+        if (beginTiming == MediaBeginTiming.BEFORE_AUDIO_THREADS) {
+            if (!transport.beginMedia { running.get() }) {
+                reportMediaOpenFailure()
+                return
+            }
+        }
         Thread({ playbackLoop() }, "RTP-Play-$localPort").start()
         Thread({ captureInitAndLoop() }, "RTP-Capt-$localPort").start()
         Thread({ timeoutLoop() }, "RTP-Timeout-$localPort").start()
+        if (beginTiming == MediaBeginTiming.AFTER_PLAYBACK_READY) {
+            Thread({ beginMediaAfterPlaybackReady() }, "RTP-Media-$localPort").start()
+        }
 
         listener?.onRtpStarted()
+    }
+
+    private fun reportMediaOpenFailure() {
+        if (!running.get()) return // a normal hangup raced with the open: not an error
+        listener?.onRtpError(transport.startError ?: "Media path failed to open")
+        stop()
+    }
+
+    /** Gateway: open the media socket once playback/injection is up (initialIncallMusicReady). */
+    private fun beginMediaAfterPlaybackReady() {
+        val ready = try {
+            initialIncallMusicReady.await(MEDIA_BEGIN_WAIT_SECONDS, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            false
+        }
+        if (!running.get()) return
+        if (!ready) Log.w(TAG, "Playback path not ready after ${MEDIA_BEGIN_WAIT_SECONDS}s — opening media anyway")
+        if (!transport.beginMedia { running.get() }) reportMediaOpenFailure()
     }
 
     /**

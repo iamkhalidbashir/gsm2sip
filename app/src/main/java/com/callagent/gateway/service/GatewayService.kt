@@ -25,6 +25,7 @@ import com.callagent.gateway.R
 import com.callagent.gateway.RootShell
 import com.callagent.gateway.bridge.CallControlTransport
 import com.callagent.gateway.bridge.CallOrchestrator
+import com.callagent.gateway.bridge.DEFAULT_LINE_ID
 import com.callagent.gateway.bridge.SipCallControl
 import com.callagent.gateway.bridge.TransportMode
 import com.callagent.gateway.bridge.TransportModeSelector
@@ -59,6 +60,8 @@ class GatewayService : Service() {
     private var cfgMode = TransportMode.SIP
     private var cfgGatewayUrl = ""
     private var cfgGatewayToken = ""
+    private var cfgLineId = DEFAULT_LINE_ID
+    private var cfgLineNumber: String? = null
     private var currentLocalIp = ""
 
     /** Persistent warning shown in the notification and the UI status; "" when none. */
@@ -87,6 +90,8 @@ class GatewayService : Service() {
                 Log.i(TAG, "Network available")
                 refreshMobileDataWarning()
                 checkNetworkChanged()
+                // After any IP-change rebuild, so a nudge never hits the link being replaced.
+                if (cfgMode == TransportMode.GATEWAY) callControl?.onNetworkAvailable()
             }
             override fun onLost(network: Network) {
                 Log.i(TAG, "Network lost")
@@ -102,10 +107,17 @@ class GatewayService : Service() {
                     broadcastLog("Network lost (ignored — call active)")
                     return
                 }
+                if (cfgMode == TransportMode.GATEWAY && callControl?.isReady == true) {
+                    // e.g. mobile data dropped while Wi-Fi still carries the control socket
+                    broadcastLog("Network lost (gateway control link still up)")
+                    return
+                }
                 broadcastLog("Network lost, reconnecting...")
                 broadcastStatus("ERROR", "Network lost")
                 updateNotification(NotifState.ERROR, "Offline")
-                reconnect()
+                // Gateway: the control connection backs off and reconnects by itself; the
+                // service only rebuilds it when the local IP changes (checkNetworkChanged).
+                if (cfgMode != TransportMode.GATEWAY) reconnect()
             }
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 refreshMobileDataWarning()
@@ -277,6 +289,13 @@ class GatewayService : Service() {
         val gatewayToken = intent?.getStringExtra(EXTRA_GATEWAY_TOKEN)
             ?: prefs.getString(GatewayPrefs.KEY_GATEWAY_TOKEN, "") ?: ""
 
+        val lineId = intent?.getStringExtra(EXTRA_GATEWAY_LINE_ID)?.trim().takeUnless { it.isNullOrEmpty() }
+            ?: prefs.getString(GatewayPrefs.KEY_GATEWAY_LINE_ID, null)?.trim().takeUnless { it.isNullOrEmpty() }
+            ?: DEFAULT_LINE_ID
+        val lineNumber = (intent?.getStringExtra(EXTRA_GATEWAY_LINE_NUMBER)
+            ?: prefs.getString(GatewayPrefs.KEY_GATEWAY_LINE_NUMBER, null))?.trim()
+            .takeUnless { it.isNullOrEmpty() }
+
         if (mode == TransportMode.SIP && (server.isEmpty() || username.isEmpty())) {
             Log.e(TAG, "Missing SIP configuration")
             broadcastLog("ERROR: Missing server or username")
@@ -303,6 +322,8 @@ class GatewayService : Service() {
             } else {
                 putString(GatewayPrefs.KEY_GATEWAY_URL, gatewayUrl)
                 putString(GatewayPrefs.KEY_GATEWAY_TOKEN, gatewayToken)
+                putString(GatewayPrefs.KEY_GATEWAY_LINE_ID, lineId)
+                putString(GatewayPrefs.KEY_GATEWAY_LINE_NUMBER, lineNumber ?: "")
             }
         }.apply()
 
@@ -313,6 +334,8 @@ class GatewayService : Service() {
         cfgPass = password
         cfgGatewayUrl = gatewayUrl
         cfgGatewayToken = gatewayToken
+        cfgLineId = lineId
+        cfgLineNumber = lineNumber
         refreshMobileDataWarning()
 
         notifStatusText = "Connecting"
@@ -363,7 +386,7 @@ class GatewayService : Service() {
         if (stopped) return
 
         val cc = try {
-            createGatewayCallControl(this, cfgGatewayUrl, cfgGatewayToken)
+            createGatewayCallControl(this, cfgGatewayUrl, cfgGatewayToken, cfgLineId, cfgLineNumber)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to create gateway client: ${e.message}", e)
             broadcastLog("ERROR: Gateway client failed — ${e.message}")
@@ -489,6 +512,7 @@ class GatewayService : Service() {
                 Log.e(TAG, "Orchestrator error: $error")
                 broadcastLog("ERROR: $error")
                 broadcastStatus("ERROR", error)
+                if (cfgMode == TransportMode.GATEWAY) updateNotification(NotifState.ERROR, error)
             }
 
             override fun onRtpStats(stats: String) {
@@ -805,6 +829,8 @@ class GatewayService : Service() {
         const val EXTRA_TRANSPORT = "transport"
         const val EXTRA_GATEWAY_URL = "gateway_url"
         const val EXTRA_GATEWAY_TOKEN = "gateway_token"
+        const val EXTRA_GATEWAY_LINE_ID = "gateway_line_id"
+        const val EXTRA_GATEWAY_LINE_NUMBER = "gateway_line_number"
         const val EXTRA_NUMBER = "number"
         const val STATUS_ACTION = "com.callagent.gateway.STATUS"
         const val LOG_ACTION = "com.callagent.gateway.LOG"
@@ -822,6 +848,8 @@ class GatewayService : Service() {
                 putExtra(EXTRA_PASS, settings.pass)
                 putExtra(EXTRA_GATEWAY_URL, settings.gatewayUrl)
                 putExtra(EXTRA_GATEWAY_TOKEN, settings.gatewayToken)
+                putExtra(EXTRA_GATEWAY_LINE_ID, settings.lineId)
+                putExtra(EXTRA_GATEWAY_LINE_NUMBER, settings.lineNumber ?: "")
             }
             context.startForegroundService(intent)
         }
