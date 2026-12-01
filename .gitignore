@@ -16,3 +16,6 @@ app/build/
 .idea/
 *.iml
 .vscode/
+
+# CMake/NDK intermediates
+.cxx/
