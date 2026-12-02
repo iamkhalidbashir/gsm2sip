@@ -104,6 +104,8 @@ class WsMediaTransport(
     private var remainder = ByteArray(0)
 
     @Volatile private var connectStartMs = 0L
+    private val levels = MediaLevels()
+    private var lastLevelsLogMs = 0L
     @Volatile private var socket: WebSocket? = null
     @Volatile private var opened = false
     private val openLatch = CountDownLatch(1)
@@ -123,6 +125,17 @@ class WsMediaTransport(
     // Connect only once RtpSession has the playback path up (see MediaTransport).
     override val connectAfterPlaybackReady: Boolean get() = true
 
+    /** Every [LEVELS_LOG_INTERVAL_MS]: one line of rx/tx audio level stats for the window, then reset. */
+    private fun maybeLogLevels() {
+        val now = clock()
+        val line = synchronized(levels) {
+            if (now - lastLevelsLogMs < LEVELS_LOG_INTERVAL_MS) return
+            lastLevelsLogMs = now
+            levels.drainLine()
+        }
+        log(line)
+    }
+
     private fun sinceConnectMs() = clock() - connectStartMs
 
     // Host only: the path, query and run ids carry the media token.
@@ -135,6 +148,7 @@ class WsMediaTransport(
     override fun beginMedia(isActive: () -> Boolean): Boolean {
         lastReceived = wallClock()
         connectStartMs = clock()
+        lastLevelsLogMs = connectStartMs
         log("media: connecting to host ${hostForLog()} (format=${format.wire})")
         try {
             socket = socketFactory(mediaUrl, listener)
@@ -182,7 +196,7 @@ class WsMediaTransport(
             16000 -> Pcm16Resample.downsample16kTo8k(src)
             else -> return
         }
-        sendFrame(ws, toWire(pcm8k))
+        sendFrame(ws, toWire(pcm8k), pcmRms(pcm8k))
     }
 
     override fun sendSilence(durationMs: Long, isActive: () -> Boolean) {
@@ -193,7 +207,7 @@ class WsMediaTransport(
             val ws = socket
             val wait: Long
             if (ws != null && opened && !closedFired.get()) {
-                sendFrame(ws, silence)
+                sendFrame(ws, silence, 0)
                 next += FRAME_MS
                 wait = next - clock()
             } else {
@@ -253,24 +267,32 @@ class WsMediaTransport(
         lastReceived = wallClock()
         if (firstRx.isEmpty()) {
             firstRx = "format=${format.wire} chunk=${bytes.size}"
+            log("media: first rx binary len=${bytes.size} hex=${hexHead(bytes)}")
             log("media: first rx frame after ${sinceConnectMs()} ms")
         }
         val data = if (remainder.isEmpty()) bytes else remainder + bytes
         val fb = format.frameBytes
         var offset = 0
         while (data.size - offset >= fb) {
-            enqueueFrame(toPcm(data.copyOfRange(offset, offset + fb)))
+            val pcm = toPcm(data.copyOfRange(offset, offset + fb))
+            levels.recordRx(pcmRms(pcm))
+            enqueueFrame(pcm)
             offset += fb
         }
         remainder = if (offset < data.size) data.copyOfRange(offset, data.size) else ByteArray(0)
+        levels.recordRxMessage(bytes.size)
+        maybeLogLevels()
     }
 
     internal fun handleText(text: String) {
         val event = try {
             JSONObject(text).optString("event", "")
         } catch (e: Exception) {
-            return
+            ""
         }
+        levels.recordText()
+        // Event name only, and only known names: other values could echo server data.
+        log("media: text event=${if (event == "clear" || event == "hangup") event else "other"}")
         when (event) {
             "clear" -> flushPlayback()
             "hangup" -> {
@@ -326,9 +348,11 @@ class WsMediaTransport(
     private fun toPcm(frame: ByteArray): ByteArray =
         if (format == WsAudioFormat.ULAW) UlawCodec.decode(frame) else frame
 
-    private fun sendFrame(ws: WebSocket, frame: ByteArray) {
+    private fun sendFrame(ws: WebSocket, frame: ByteArray, rms: Int) {
         if (ws.queueSize() > MAX_SEND_QUEUE_FRAMES * format.frameBytes) return // consumer is stalled: drop, stay real-time
         if (ws.send(frame.toByteString())) {
+            levels.recordTx(rms)
+            maybeLogLevels()
             if (tx == 0L) {
                 firstTx = "format=${format.wire} len=${frame.size}"
                 log("media: first tx frame after ${sinceConnectMs()} ms")
@@ -365,6 +389,23 @@ class WsMediaTransport(
         private const val TAG = "WsMediaTransport"
         /** Max wait for the media WebSocket upgrade; SayHi can be slow to accept (live: >5 s). */
         const val OPEN_TIMEOUT_MS = 15_000L
+        const val LEVELS_LOG_INTERVAL_MS = 5_000L
+
+        /** RMS of PCM16 little-endian samples. */
+        internal fun pcmRms(pcm: ByteArray): Int {
+            val n = pcm.size / 2
+            if (n == 0) return 0
+            var sum = 0.0
+            for (i in 0 until n) {
+                val s = ((pcm[i * 2 + 1].toInt() shl 8) or (pcm[i * 2].toInt() and 0xFF)).toShort().toInt()
+                sum += s.toDouble() * s
+            }
+            return Math.sqrt(sum / n).toInt()
+        }
+
+        /** First 16 bytes as hex (never more: frames are audio, but keep the log small). */
+        internal fun hexHead(b: ByteArray): String =
+            b.take(16).joinToString(" ") { "%02x".format(it.toInt() and 0xFF) }
         const val SAMPLE_RATE = 8000
         const val FRAME_MS = 20L
         const val MAX_QUEUE_FRAMES = 5
@@ -384,5 +425,53 @@ class WsMediaTransport(
 
         private fun defaultFactory(): (String, WebSocketListener) -> WebSocket =
             { url, l -> GatewayHttp.mediaClient.newWebSocket(Request.Builder().url(url).build(), l) }
+    }
+}
+
+/** Window counters for rx/tx frame RMS.  All access is synchronized on the instance. */
+internal class MediaLevels {
+    private var rxFrames = 0
+    private var rxSum = 0L
+    private var rxMax = 0
+    private var rxNonzero = 0
+    private var txFrames = 0
+    private var txSum = 0L
+    private var txMax = 0
+    private var rxBytes = 0L
+    private var lastFrameBytes = 0
+    private var textMsgs = 0
+
+    @Synchronized fun recordRx(rms: Int) {
+        rxFrames++
+        rxSum += rms
+        if (rms > rxMax) rxMax = rms
+        if (rms > 0) rxNonzero++
+    }
+
+    @Synchronized fun recordTx(rms: Int) {
+        txFrames++
+        txSum += rms
+        if (rms > txMax) txMax = rms
+    }
+
+    @Synchronized fun recordRxMessage(bytes: Int) {
+        rxBytes += bytes
+        lastFrameBytes = bytes
+    }
+
+    @Synchronized fun recordText() {
+        textMsgs++
+    }
+
+    /** The window's summary line; resets the window counters (lastFrameBytes persists). */
+    @Synchronized fun drainLine(): String {
+        val line = "media: rx frames=$rxFrames rms avg=${if (rxFrames > 0) rxSum / rxFrames else 0} " +
+            "max=$rxMax nonzeroFrames=$rxNonzero | tx frames=$txFrames rms avg=" +
+            "${if (txFrames > 0) txSum / txFrames else 0} max=$txMax | " +
+            "rxBytes=$rxBytes lastFrameBytes=$lastFrameBytes textMsgs=$textMsgs"
+        rxFrames = 0; rxSum = 0; rxMax = 0; rxNonzero = 0
+        txFrames = 0; txSum = 0; txMax = 0
+        rxBytes = 0; textMsgs = 0
+        return line
     }
 }

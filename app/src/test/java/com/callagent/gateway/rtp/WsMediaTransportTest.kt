@@ -417,7 +417,7 @@ class WsMediaTransportTest {
         h.now += 30
         h.transport.sendPcmFrame(pcmFrame(0), 320, 8000)
         h.transport.sendPcmFrame(pcmFrame(1), 320, 8000)
-        assertEquals(listOf("media: first rx frame after 120 ms"), h.logs.filter { it.contains("first rx") })
+        assertEquals(listOf("media: first rx frame after 120 ms"), h.logs.filter { it.contains("first rx frame") })
         assertEquals(listOf("media: first tx frame after 150 ms"), h.logs.filter { it.contains("first tx") })
     }
 
@@ -434,5 +434,101 @@ class WsMediaTransportTest {
         h.logs.forEach {
             assertFalse(it, it.contains("TOKEN") || it.contains("opaque"))
         }
+    }
+
+    private fun constPcm(value: Int, samples: Int = 160): ByteArray {
+        val out = ByteArray(samples * 2)
+        for (i in 0 until samples) {
+            out[i * 2] = (value and 0xFF).toByte()
+            out[i * 2 + 1] = ((value shr 8) and 0xFF).toByte()
+        }
+        return out
+    }
+
+    @Test
+    fun rmsOfConstantAndSilentFrames() {
+        assertEquals(0, WsMediaTransport.pcmRms(ByteArray(320)))
+        assertEquals(1000, WsMediaTransport.pcmRms(constPcm(1000)))
+        assertEquals(1000, WsMediaTransport.pcmRms(constPcm(-1000)))
+    }
+
+    @Test
+    fun windowLineSummarisesRxAndTxAfterFiveSeconds() {
+        val h = Harness(WsAudioFormat.PCM16)
+        h.onConnect = { h.transport.handleOpen(101) }
+        h.transport.start()
+        h.transport.beginMedia { true }
+        h.logs.clear()
+
+        h.transport.handleBinary(constPcm(0))      // silent frame
+        h.transport.handleBinary(constPcm(1000))
+        h.transport.handleBinary(constPcm(3000))
+        h.transport.sendPcmFrame(constPcm(200), 320, 8000)
+        h.transport.sendPcmFrame(constPcm(400), 320, 8000)
+        h.transport.handleText("""{"event":"clear"}""")
+        assertTrue(h.logs.none { it.contains("rx frames=") }) // window not over yet
+
+        h.now += 5_000
+        h.transport.handleBinary(constPcm(2000)) // closes the window (counted in it)
+        val line = h.logs.single { it.contains("rx frames=") }
+        assertEquals(
+            "media: rx frames=4 rms avg=1500 max=3000 nonzeroFrames=3 | tx frames=2 rms avg=300 max=400 | " +
+                "rxBytes=1280 lastFrameBytes=320 textMsgs=1",
+            line,
+        )
+
+        // The window was reset.
+        h.now += 5_000
+        h.transport.sendPcmFrame(constPcm(100), 320, 8000)
+        assertTrue(h.logs.last().startsWith("media: rx frames=0 rms avg=0 max=0 nonzeroFrames=0 | tx frames=1 rms avg=100"))
+    }
+
+    @Test
+    fun ulawRxRmsIsMeasuredAfterDecoding() {
+        val h = Harness(WsAudioFormat.ULAW)
+        h.onConnect = { h.transport.handleOpen(101) }
+        h.transport.start()
+        h.transport.beginMedia { true }
+        val ulaw = com.callagent.gateway.phonegateway.UlawCodec.encode(constPcm(2000))
+        assertEquals(160, ulaw.size)
+        h.transport.handleBinary(ulaw)
+        h.now += 5_000
+        h.transport.handleBinary(ByteArray(160) { 0xFF.toByte() })
+        val line = h.logs.single { it.contains("rx frames=") }
+        val avg = Regex("rms avg=(\\d+)").find(line)!!.groupValues[1].toInt()
+        assertTrue(line, avg in 900..1100) // (2000ish + 0) / 2
+        assertTrue(line, line.contains("nonzeroFrames=1"))
+    }
+
+    @Test
+    fun firstBinaryLogsLengthAndSixteenBytesOnly() {
+        val h = Harness(WsAudioFormat.PCM16)
+        h.onConnect = { h.transport.handleOpen(101) }
+        h.transport.start()
+        h.transport.beginMedia { true }
+        h.transport.handleBinary(ByteArray(320) { it.toByte() })
+        h.transport.handleBinary(ByteArray(320) { 9 })
+        val lines = h.logs.filter { it.contains("first rx binary") }
+        assertEquals(
+            listOf("media: first rx binary len=320 hex=00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f"),
+            lines,
+        )
+        assertTrue(h.logs.none { it.contains("example.invalid/") || it.contains("TOKEN") })
+    }
+
+    @Test
+    fun textEventsAreLoggedByKnownNameOnly() {
+        val h = Harness(WsAudioFormat.PCM16)
+        h.onConnect = { h.transport.handleOpen(101) }
+        h.transport.start()
+        h.transport.beginMedia { true }
+        h.transport.handleText("""{"event":"clear"}""")
+        h.transport.handleText("""{"event":"secret-run-123"}""")
+        h.transport.handleText("not json")
+        val events = h.logs.filter { it.startsWith("media: text event=") }
+        assertEquals(
+            listOf("media: text event=clear", "media: text event=other", "media: text event=other"),
+            events,
+        )
     }
 }
