@@ -17,7 +17,7 @@ object GatewayHttp {
     /** Media socket client: WebSocket pings every 10 s detect half-open sockets. */
     val mediaClient: OkHttpClient by lazy {
         client.newBuilder()
-            .connectTimeout(5, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
             .pingInterval(10, TimeUnit.SECONDS)
             .build()
     }

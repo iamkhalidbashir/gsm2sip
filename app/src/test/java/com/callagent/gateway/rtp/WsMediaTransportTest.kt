@@ -38,17 +38,19 @@ class WsMediaTransportTest {
         val closedReasons = mutableListOf<String>()
         var now = 1_000L
         var url: String? = null
+        val logs = mutableListOf<String>()
+        var onConnect: () -> Unit = {}
         val transport = WsMediaTransport(
             mediaUrl = "wss://example.invalid/opaque/TOKEN",
             format = format,
             onClosed = { closedReasons += it },
             openTimeoutMs = 50,
-            socketFactory = { u, _: WebSocketListener -> url = u; socket },
+            socketFactory = { u, _: WebSocketListener -> url = u; onConnect(); socket },
             clock = { now },
             wallClock = { now },
             callbackExecutor = java.util.concurrent.Executor { it.run() },
             sleeper = { now += it },
-            log = {},
+            log = { logs += it },
         )
 
         /** start + beginMedia with the socket opening immediately (open signalled before await). */
@@ -349,5 +351,88 @@ class WsMediaTransportTest {
         h.open()
         h.transport.handleBinary(ByteArray(100))
         assertEquals("format=pcm16 chunk=100", h.transport.firstRxInfo)
+    }
+
+    @Test
+    fun openTimeoutDefaultsToFifteenSeconds() {
+        assertEquals(15_000L, WsMediaTransport.OPEN_TIMEOUT_MS)
+    }
+
+    @Test
+    fun logsConnectingWithHostOnly() {
+        val h = Harness(WsAudioFormat.ULAW)
+        h.onConnect = { h.transport.handleOpen(101) }
+        h.transport.start()
+        h.transport.beginMedia { true }
+        assertTrue(h.logs.contains("media: connecting to host example.invalid (format=ulaw)"))
+    }
+
+    @Test
+    fun timeoutWithNeverOpeningSocketIsLoggedAndFailsTheCall() {
+        val h = Harness(WsAudioFormat.PCM16)
+        h.onConnect = { h.now += 15_000 } // time passes; the upgrade never answers
+        h.transport.start()
+        assertFalse(h.transport.beginMedia { true })
+        assertTrue(h.logs.contains("media: no handshake response after 15000 ms (timeout)"))
+        assertEquals(listOf("media_open_failed"), h.closedReasons)
+        assertTrue(h.socket.cancelled)
+    }
+
+    @Test
+    fun openLogCarriesElapsedTimeAndHttpCode() {
+        val h = Harness(WsAudioFormat.PCM16)
+        h.onConnect = { h.now += 800; h.transport.handleOpen(101) }
+        h.transport.start()
+        assertTrue(h.transport.beginMedia { true })
+        assertTrue(h.logs.contains("media: open after 800 ms (HTTP 101)"))
+    }
+
+    @Test
+    fun failureLogHasClassAndHttpCodeButNoMessage() {
+        val h = Harness(WsAudioFormat.PCM16)
+        h.onConnect = { h.now += 300; h.transport.handleFailure(java.io.IOException("wss://secret/TOKEN"), 403) }
+        h.transport.start()
+        assertFalse(h.transport.beginMedia { true })
+        assertTrue(h.logs.contains("media: failure after 300 ms: IOException (HTTP 403)"))
+    }
+
+    @Test
+    fun closeBeforeOpenIsLogged() {
+        val h = Harness(WsAudioFormat.PCM16)
+        h.onConnect = { h.now += 50; h.transport.handleClosed(1006) }
+        h.transport.start()
+        assertFalse(h.transport.beginMedia { true })
+        assertTrue(h.logs.contains("media: closed before open after 50 ms, code 1006"))
+    }
+
+    @Test
+    fun firstRxAndTxFramesAreLoggedOnce() {
+        val h = Harness(WsAudioFormat.PCM16)
+        h.onConnect = { h.transport.handleOpen(101) }
+        h.transport.start()
+        h.transport.beginMedia { true }
+        h.now += 120
+        h.transport.handleBinary(pcmFrame(0))
+        h.transport.handleBinary(pcmFrame(1))
+        h.now += 30
+        h.transport.sendPcmFrame(pcmFrame(0), 320, 8000)
+        h.transport.sendPcmFrame(pcmFrame(1), 320, 8000)
+        assertEquals(listOf("media: first rx frame after 120 ms"), h.logs.filter { it.contains("first rx") })
+        assertEquals(listOf("media: first tx frame after 150 ms"), h.logs.filter { it.contains("first tx") })
+    }
+
+    @Test
+    fun logsNeverContainPathOrToken() {
+        val h = Harness(WsAudioFormat.PCM16)
+        h.onConnect = { h.transport.handleOpen(101) }
+        h.transport.start()
+        h.transport.beginMedia { true }
+        h.transport.handleBinary(pcmFrame(0))
+        h.transport.sendPcmFrame(pcmFrame(0), 320, 8000)
+        h.transport.handleFailure(java.io.IOException("wss://example.invalid/opaque/TOKEN"), null)
+        h.transport.handleClosed(1006)
+        h.logs.forEach {
+            assertFalse(it, it.contains("TOKEN") || it.contains("opaque"))
+        }
     }
 }

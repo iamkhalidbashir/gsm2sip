@@ -56,7 +56,7 @@ class WsMediaTransport(
     private val mediaUrl: String,
     private val format: WsAudioFormat,
     private val onClosed: (reason: String) -> Unit,
-    private val openTimeoutMs: Long = 5_000,
+    private val openTimeoutMs: Long = OPEN_TIMEOUT_MS,
     private val socketFactory: (url: String, listener: WebSocketListener) -> WebSocket = defaultFactory(),
     /** Monotonic ms clock for buffering and pacing. */
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
@@ -103,6 +103,7 @@ class WsMediaTransport(
     // Reader-thread only: bytes of a partial frame.
     private var remainder = ByteArray(0)
 
+    @Volatile private var connectStartMs = 0L
     @Volatile private var socket: WebSocket? = null
     @Volatile private var opened = false
     private val openLatch = CountDownLatch(1)
@@ -122,8 +123,19 @@ class WsMediaTransport(
     // Connect only once RtpSession has the playback path up (see MediaTransport).
     override val connectAfterPlaybackReady: Boolean get() = true
 
+    private fun sinceConnectMs() = clock() - connectStartMs
+
+    // Host only: the path, query and run ids carry the media token.
+    private fun hostForLog(): String = try {
+        java.net.URI(mediaUrl).host ?: "unknown"
+    } catch (_: Exception) {
+        "unknown"
+    }
+
     override fun beginMedia(isActive: () -> Boolean): Boolean {
         lastReceived = wallClock()
+        connectStartMs = clock()
+        log("media: connecting to host ${hostForLog()} (format=${format.wire})")
         try {
             socket = socketFactory(mediaUrl, listener)
         } catch (e: Exception) {
@@ -141,7 +153,7 @@ class WsMediaTransport(
             false
         }
         if (!ok) {
-            log("media: socket did not open")
+            log("media: no handshake response after ${sinceConnectMs()} ms (timeout)")
             socket?.cancel()
             fail("media_open_failed")
             return false
@@ -230,7 +242,8 @@ class WsMediaTransport(
 
     // ---- socket events (OkHttp reader thread; internal for tests) ---------
 
-    internal fun handleOpen() {
+    internal fun handleOpen(httpCode: Int? = null) {
+        log("media: open after ${sinceConnectMs()} ms (HTTP ${httpCode ?: "none"})")
         opened = true
         openLatch.countDown()
     }
@@ -238,7 +251,10 @@ class WsMediaTransport(
     internal fun handleBinary(bytes: ByteArray) {
         if (closedFired.get()) return
         lastReceived = wallClock()
-        if (firstRx.isEmpty()) firstRx = "format=${format.wire} chunk=${bytes.size}"
+        if (firstRx.isEmpty()) {
+            firstRx = "format=${format.wire} chunk=${bytes.size}"
+            log("media: first rx frame after ${sinceConnectMs()} ms")
+        }
         val data = if (remainder.isEmpty()) bytes else remainder + bytes
         val fb = format.frameBytes
         var offset = 0
@@ -265,11 +281,17 @@ class WsMediaTransport(
     }
 
     internal fun handleClosed(code: Int) {
+        if (!opened && !closedFired.get() && !stopping) {
+            log("media: closed before open after ${sinceConnectMs()} ms, code $code")
+        }
         openLatch.countDown()
         if (!stopping) fail("media_closed_$code")
     }
 
-    internal fun handleFailure(t: Throwable) {
+    internal fun handleFailure(t: Throwable, httpCode: Int? = null) {
+        if (!closedFired.get() && !stopping) {
+            log("media: failure after ${sinceConnectMs()} ms: ${t.javaClass.simpleName} (HTTP ${httpCode ?: "none"})")
+        }
         openLatch.countDown()
         // Class name only: exception messages can embed the URL.
         if (!stopping) fail("media_failure_${t.javaClass.simpleName}")
@@ -307,7 +329,10 @@ class WsMediaTransport(
     private fun sendFrame(ws: WebSocket, frame: ByteArray) {
         if (ws.queueSize() > MAX_SEND_QUEUE_FRAMES * format.frameBytes) return // consumer is stalled: drop, stay real-time
         if (ws.send(frame.toByteString())) {
-            if (tx == 0L) firstTx = "format=${format.wire} len=${frame.size}"
+            if (tx == 0L) {
+                firstTx = "format=${format.wire} len=${frame.size}"
+                log("media: first tx frame after ${sinceConnectMs()} ms")
+            }
             tx++
         }
     }
@@ -325,7 +350,7 @@ class WsMediaTransport(
     }
 
     private val listener = object : WebSocketListener() {
-        override fun onOpen(webSocket: WebSocket, response: Response) = handleOpen()
+        override fun onOpen(webSocket: WebSocket, response: Response) = handleOpen(response.code)
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) = handleBinary(bytes.toByteArray())
         override fun onMessage(webSocket: WebSocket, text: String) = handleText(text)
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -333,11 +358,13 @@ class WsMediaTransport(
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = handleClosed(code)
-        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = handleFailure(t)
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = handleFailure(t, response?.code)
     }
 
     companion object {
         private const val TAG = "WsMediaTransport"
+        /** Max wait for the media WebSocket upgrade; SayHi can be slow to accept (live: >5 s). */
+        const val OPEN_TIMEOUT_MS = 15_000L
         const val SAMPLE_RATE = 8000
         const val FRAME_MS = 20L
         const val MAX_QUEUE_FRAMES = 5
