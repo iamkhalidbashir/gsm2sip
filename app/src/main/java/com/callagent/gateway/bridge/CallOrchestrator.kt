@@ -368,7 +368,7 @@ class CallOrchestrator(
                     } else {
                         // DIALLER flow: GSM active → place SIP call to Asterisk (like inbound)
                         bridgeState = BridgeState.GSM_ANSWERED
-                        listener?.onStateChanged(bridgeState, "GSM answered, calling Asterisk")
+                        listener?.onStateChanged(bridgeState, if (callControl.name == "SIP") "GSM answered, calling Asterisk" else "GSM answered, offering call to backend")
                         Thread({ handleInboundFlow(call) }, "SIP-OutCall").start()
                     }
                 } else {
@@ -503,7 +503,7 @@ class CallOrchestrator(
         Log.i(TAG, "Inbound flow: placing SIP call for GSM caller $callerNumber")
 
         bridgeState = BridgeState.SIP_CALLING
-        listener?.onStateChanged(bridgeState, "Calling Asterisk for $callerNumber")
+        listener?.onStateChanged(bridgeState, "${if (callControl.name == "SIP") "Calling Asterisk" else "Offering call to backend"} for $callerNumber")
 
         val callRef = activeCallRef ?: newCallRef().also { activeCallRef = it }
         callControl.offerIncomingCall(

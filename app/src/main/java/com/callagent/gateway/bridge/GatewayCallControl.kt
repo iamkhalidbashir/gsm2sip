@@ -420,8 +420,8 @@ class GatewayCallControl(
                 GatewayConnectionState.DISCONNECTED -> {
                     lineAccepted = false
                     if (!stopRequested) {
-                        uiLog("Control connection lost${detail?.let { " ($it)" } ?: ""}, reconnecting")
                         val info = describeDisconnect(detail)
+                        uiLog(info)
                         post {
                             listener?.onConnectionState(CallControlTransport.ConnectionState.DISCONNECTED, info)
                         }
@@ -478,12 +478,9 @@ class GatewayCallControl(
         private const val MAX_REASON = 64
         private val sessionCounter = AtomicInteger(50_000)
 
+        /** The connection already formats "Connecting… (attempt N, last error: X)". */
         internal fun describeDisconnect(detail: String?): String =
-            if (detail == GatewayControlConnection.DETAIL_UNAVAILABLE_OR_AUTH) {
-                "SayHi unavailable or token rejected — retrying"
-            } else {
-                "Gateway disconnected — reconnecting"
-            }
+            detail ?: "Gateway disconnected — reconnecting"
 
         internal fun describeStop(detail: String?): String = when (detail) {
             "auth_failed" -> "Token rejected — check settings"

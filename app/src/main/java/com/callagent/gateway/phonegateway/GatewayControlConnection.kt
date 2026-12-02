@@ -5,14 +5,17 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import java.io.InterruptedIOException
 import java.net.URI
 import java.net.URISyntaxException
+import java.net.UnknownHostException
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.SSLException
 
 enum class GatewayConnectionState {
     /** Not connected; a reconnect is scheduled. */
@@ -26,10 +29,8 @@ enum class GatewayConnectionState {
     READY,
 
     /**
-     * Terminal, no more reconnects.  Detail is one of: "stopped", "replaced" (close code 4409),
-     * "auth_failed" (HTTP 401/403 or close code 4401; an HTTP 503 handshake is NOT terminal, it
-     * reconnects with DISCONNECTED detail "unavailable_or_auth"), or the server error code
-     * (e.g. "protocol_unsupported").
+     * Terminal, no more reconnects.  Detail is one of: "stopped", "replaced" (close code 4409)
+     * or "auth_failed" (close code 4401 only).  Everything else is retried forever.
      */
     STOPPED,
 }
@@ -46,7 +47,7 @@ interface GatewayControlListener {
     fun onRejectIncoming(reject: RejectIncoming)
     fun onHangup(hangup: Hangup)
 
-    /** Server `error`.  [fatal] is true for protocol_unsupported: reconnecting has stopped. */
+    /** Server `error`.  [fatal] is always false now: even protocol_unsupported is retried with backoff. */
     fun onError(error: ServerError, fatal: Boolean)
 }
 
@@ -109,9 +110,12 @@ class ExecutorGatewayScheduler(
  * JSON heartbeat, dead-connection detection, reconnect with backoff, handshake watchdog.
  *
  * Terminal ([GatewayConnectionState.STOPPED]): [stop], close code 4409 ("replaced", so two
- * instances sharing a token do not ping-pong), HTTP 401/403 or close code 4401 ("auth_failed"; HTTP 503 at the
- * handshake is ambiguous, see plan v4.3 item I, and keeps retrying with backoff),
- * protocol_unsupported, or a welcome with another protocol version.  The instance is single-use:
+ * instances sharing a token do not ping-pong), or close code 4401 ("auth_failed", the only
+ * token verdict).  Everything else is retried with backoff forever (plan v4.4 item I): any HTTP
+ * status at the handshake (the router answers 403/503 while a runtime restarts), DNS/TLS/timeout
+ * errors, other close codes, a missing welcome, protocol_unsupported, or a welcome with another
+ * protocol version.  While retrying, the DISCONNECTED/CONNECTING detail reads
+ * "Connecting… (attempt N, last error: X)", X being a short safe label.  The instance is single-use:
  * after STOPPED (for example once settings change) create a new one.  [stop] is idempotent and
  * safe after any terminal state.
  *
@@ -154,6 +158,8 @@ class GatewayControlConnection(
     private var reconnectTask: GatewayCancelable? = null
     private var tickTask: GatewayCancelable? = null
     private var watchdogTask: GatewayCancelable? = null
+    private var attempt = 0 // reconnect attempts since the last welcome
+    private var lastError = ""
 
     fun start() {
         if (!startRequested.compareAndSet(false, true)) return
@@ -201,7 +207,7 @@ class GatewayControlConnection(
 
     private fun connect() {
         val gen = ++generation
-        setState(GatewayConnectionState.CONNECTING, null)
+        setState(GatewayConnectionState.CONNECTING, if (attempt > 0) retryInfo() else null)
         val request = Request.Builder()
             .url(config.url)
             .header(TOKEN_HEADER, config.token)
@@ -210,14 +216,14 @@ class GatewayControlConnection(
             socket = socketFactory(request, SocketListener(gen))
         } catch (e: Exception) {
             log("control: connect error ${e.javaClass.simpleName}")
-            handleDisconnect(gen, -1, "connect_error", 0)
+            handleDisconnect(gen, -1, "network")
             return
         }
         watchdogTask = scheduler.schedule(HANDSHAKE_TIMEOUT_MS, guarded {
             if (gen == generation && state == GatewayConnectionState.CONNECTING) {
                 log("control: handshake timed out")
                 socket?.cancel()
-                handleDisconnect(gen, -1, "handshake_timeout", 0)
+                handleDisconnect(gen, -1, "timeout")
             }
         })
     }
@@ -233,7 +239,7 @@ class GatewayControlConnection(
         } catch (e: Exception) {
             log("control: hello error ${e.javaClass.simpleName}")
             socket?.cancel()
-            handleDisconnect(gen, -1, "hello_error", 0)
+            handleDisconnect(gen, -1, "hello error")
             return
         }
         // Pings and pongs must not keep a welcome-less connection alive.
@@ -241,7 +247,7 @@ class GatewayControlConnection(
             if (gen == generation && state == GatewayConnectionState.CONNECTED) {
                 log("control: no welcome in time")
                 socket?.cancel()
-                handleDisconnect(gen, -1, "welcome_timeout", 0)
+                handleDisconnect(gen, -1, "no welcome")
             }
         })
         tickTask?.cancel()
@@ -257,7 +263,7 @@ class GatewayControlConnection(
                 GatewayHeartbeat.Action.DEAD -> {
                     log("control: no data for 45 s, treating connection as dead")
                     socket?.cancel()
-                    handleDisconnect(gen, -1, "dead", 0)
+                    handleDisconnect(gen, -1, "no data")
                 }
             }
         } catch (e: Exception) {
@@ -281,10 +287,11 @@ class GatewayControlConnection(
             is Pong -> Unit
             is Welcome -> {
                 if (m.protocol != GatewayProtocol.VERSION) {
-                    fatal(ServerError(GatewayProtocol.ERROR_PROTOCOL_UNSUPPORTED, "server protocol ${m.protocol}"))
+                    protocolError(ServerError(GatewayProtocol.ERROR_PROTOCOL_UNSUPPORTED, "server protocol ${m.protocol}"))
                     return
                 }
                 backoff.reset()
+                attempt = 0
                 watchdogTask?.cancel()
                 setState(GatewayConnectionState.READY, null)
                 safe { listener.onWelcome(m) }
@@ -294,47 +301,54 @@ class GatewayControlConnection(
             is RejectIncoming -> safe { listener.onRejectIncoming(m) }
             is Hangup -> safe { listener.onHangup(m) }
             is ServerError -> {
-                val isFatal = m.code == GatewayProtocol.ERROR_PROTOCOL_UNSUPPORTED
-                log("control: server error code=${m.code}${if (isFatal) " (fatal)" else ""}")
-                if (isFatal) fatal(m) else safe { listener.onError(m, false) }
+                log("control: server error code=${m.code.take(32)}")
+                if (m.code == GatewayProtocol.ERROR_PROTOCOL_UNSUPPORTED) protocolError(m) else safe { listener.onError(m, false) }
             }
         }
     }
 
-    private fun fatal(error: ServerError) {
-        terminal(error.code)
-        safe { listener.onError(error, true) }
+    /** Surface the error and retry with backoff (the server may be mid-deploy). */
+    private fun protocolError(error: ServerError) {
+        safe { listener.onError(error, false) }
+        try {
+            socket?.cancel()
+        } catch (_: Exception) {
+        }
+        handleDisconnect(generation, -1, GatewayProtocol.ERROR_PROTOCOL_UNSUPPORTED)
     }
 
-    private fun handleDisconnect(gen: Int, code: Int, detail: String?, httpStatus: Int) {
+    /**
+     * Only close code 4401 means a bad or revoked token, and 4409 means another connection took
+     * over.  Everything else (any HTTP status, DNS/TLS/timeouts, other close codes) is retried
+     * forever.  [label] is a short, safe description of the failure (never a URL or token).
+     */
+    private fun handleDisconnect(gen: Int, code: Int, label: String) {
         if (gen != generation || stopped) return
-        when {
-            code == CLOSE_REPLACED -> {
+        when (code) {
+            CLOSE_REPLACED -> {
                 log("control: replaced by a newer connection (4409); not reconnecting")
                 terminal("replaced")
             }
-            // 4401: SayHi accepts the handshake and closes with 4401 for a bad/revoked token.
-            // HTTP 401/403 at the handshake is unambiguous (e.g. a direct connection without the
-            // Sapps router), so it is terminal too.
-            code == CLOSE_AUTH || httpStatus == 401 || httpStatus == 403 -> {
-                log("control: authentication failed; not reconnecting")
+            CLOSE_AUTH -> {
+                log("control: token rejected (4401); not reconnecting")
                 terminal("auth_failed")
             }
-            // The Sapps router turns a refused upgrade (401/403) into 503, so 503 cannot
-            // distinguish a bad token from a runtime that is down: keep retrying with backoff.
-            httpStatus == 503 -> reconnectLater(DETAIL_UNAVAILABLE_OR_AUTH)
-            else -> reconnectLater(detail)
+            else -> reconnectLater(if (code >= 0) "close $code" else label)
         }
     }
 
-    private fun reconnectLater(detail: String?) {
+    private fun retryInfo() = "Connecting… (attempt $attempt, last error: $lastError)"
+
+    private fun reconnectLater(label: String) {
         generation++
         tickTask?.cancel()
         watchdogTask?.cancel()
         socket = null
-        setState(GatewayConnectionState.DISCONNECTED, detail)
+        attempt++
+        lastError = label
+        setState(GatewayConnectionState.DISCONNECTED, retryInfo())
         val delay = backoff.nextDelayMs()
-        log("control: reconnecting in ${delay / 1000} s")
+        log("control: reconnecting in ${delay / 1000} s (attempt $attempt, last error: $label)")
         reconnectTask = scheduler.schedule(delay, guarded { if (!stopped) connect() })
     }
 
@@ -387,18 +401,17 @@ class GatewayControlConnection(
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
             webSocket.close(1000, null)
-            post { handleDisconnect(gen, code, "closed $code", 0) }
+            post { handleDisconnect(gen, code, "close $code") }
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            post { handleDisconnect(gen, code, "closed $code", 0) }
+            post { handleDisconnect(gen, code, "close $code") }
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            // Class name and HTTP status only: messages can embed the URL.
-            val status = response?.code ?: 0
-            val detail = "failure ${t.javaClass.simpleName}" + if (status != 0) " http=$status" else ""
-            post { handleDisconnect(gen, -1, detail, status) }
+            // A short label only: exception messages can embed the URL.
+            val label = errorLabel(t, response?.code ?: 0)
+            post { handleDisconnect(gen, -1, label) }
         }
 
         private fun post(block: () -> Unit) {
@@ -412,8 +425,15 @@ class GatewayControlConnection(
         const val CLOSE_REPLACED = 4409
         const val CLOSE_AUTH = 4401
 
-        /** DISCONNECTED detail for an HTTP 503 handshake: server unavailable or token rejected (ambiguous). */
-        const val DETAIL_UNAVAILABLE_OR_AUTH = "unavailable_or_auth"
+
+        internal fun errorLabel(t: Throwable, httpStatus: Int): String = when {
+            httpStatus != 0 -> "HTTP $httpStatus"
+            t is UnknownHostException -> "DNS"
+            t is SSLException -> "TLS"
+            t is InterruptedIOException -> "timeout" // includes SocketTimeoutException
+            else -> "network"
+        }
+
         const val HANDSHAKE_TIMEOUT_MS = 15_000L
         const val WELCOME_TIMEOUT_MS = 15_000L
         private const val TICK_MS = 1_000L

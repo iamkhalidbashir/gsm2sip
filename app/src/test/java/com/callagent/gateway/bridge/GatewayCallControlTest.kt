@@ -485,12 +485,9 @@ class GatewayCallControlTest {
     }
 
     @Test
-    fun disconnectTextsDistinguishAmbiguous503() {
-        assertEquals(
-            "SayHi unavailable or token rejected — retrying",
-            GatewayCallControl.describeDisconnect("unavailable_or_auth"),
-        )
-        assertEquals("Gateway disconnected — reconnecting", GatewayCallControl.describeDisconnect("dead"))
+    fun disconnectTextShowsAttemptAndLastError() {
+        val info = "Connecting… (attempt 3, last error: HTTP 403)"
+        assertEquals(info, GatewayCallControl.describeDisconnect(info))
         assertEquals("Gateway disconnected — reconnecting", GatewayCallControl.describeDisconnect(null))
     }
 

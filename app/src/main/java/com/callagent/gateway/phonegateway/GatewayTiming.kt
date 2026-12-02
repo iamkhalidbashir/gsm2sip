@@ -1,14 +1,20 @@
 package com.callagent.gateway.phonegateway
 
-/** Reconnect delays: 1, 2, 5, 10, 30 s, then 30 s forever. */
-class GatewayBackoff(private val stepsMs: LongArray = DEFAULT_STEPS_MS) {
+/**
+ * Reconnect delays: 1, 2, 5, 10, 30, 60 s, then 60 s forever, each with +-20 % jitter
+ * (`random` returns [0, 1); inject a fixed value in tests, 0.5 means no jitter).
+ */
+class GatewayBackoff(
+    private val stepsMs: LongArray = DEFAULT_STEPS_MS,
+    private val random: () -> Double = { Math.random() },
+) {
     private var index = 0
 
     /** Delay before the next attempt; advances the sequence. */
     fun nextDelayMs(): Long {
         val d = stepsMs[minOf(index, stepsMs.size - 1)]
         if (index < stepsMs.size) index++
-        return d
+        return Math.round(d * (1.0 - JITTER + 2 * JITTER * random()))
     }
 
     /** Call after a session was established (welcome received). */
@@ -17,7 +23,8 @@ class GatewayBackoff(private val stepsMs: LongArray = DEFAULT_STEPS_MS) {
     }
 
     companion object {
-        val DEFAULT_STEPS_MS = longArrayOf(1_000, 2_000, 5_000, 10_000, 30_000)
+        val DEFAULT_STEPS_MS = longArrayOf(1_000, 2_000, 5_000, 10_000, 30_000, 60_000)
+        const val JITTER = 0.2
     }
 }
 

@@ -5,15 +5,15 @@ import org.junit.Test
 
 class GatewayTimingTest {
     @Test
-    fun backoffFollowsSequenceAndCapsAtThirtySeconds() {
-        val b = GatewayBackoff()
+    fun backoffFollowsSequenceAndCapsAtSixtySeconds() {
+        val b = GatewayBackoff(random = { 0.5 })
         val seq = (1..8).map { b.nextDelayMs() }
-        assertEquals(listOf(1000L, 2000L, 5000L, 10000L, 30000L, 30000L, 30000L, 30000L), seq)
+        assertEquals(listOf(1000L, 2000L, 5000L, 10000L, 30000L, 60000L, 60000L, 60000L), seq)
     }
 
     @Test
     fun backoffResetRestartsSequence() {
-        val b = GatewayBackoff()
+        val b = GatewayBackoff(random = { 0.5 })
         repeat(4) { b.nextDelayMs() }
         b.reset()
         assertEquals(1000L, b.nextDelayMs())

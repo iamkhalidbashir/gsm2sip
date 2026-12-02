@@ -91,6 +91,7 @@ class GatewayControlConnectionTest {
         val sched = ManualScheduler()
         val rec = Recorder()
         var throwLines = false
+        var random = 0.5 // no jitter
         val sockets = mutableListOf<FakeSocket>()
         val listeners = mutableListOf<WebSocketListener>()
         val conn = GatewayControlConnection(
@@ -107,6 +108,7 @@ class GatewayControlConnectionTest {
             },
             clock = { sched.now },
             scheduler = sched,
+            backoff = GatewayBackoff(random = { random }),
             log = {},
         )
         val last get() = sockets.last()
@@ -283,36 +285,119 @@ class GatewayControlConnectionTest {
         assertEquals(1, e.sockets.size)
     }
 
+    private fun Env.lastDetail() = rec.states.last().second
+
     @Test
-    fun handshake401And403AreTerminalAuthFailed() {
-        for (code in listOf(401, 403)) {
+    fun handshake401And403AreRetriedNotTerminal() {
+        for (code in listOf(401, 403, 404, 502, 503)) {
             val e = Env()
             e.conn.start()
             e.lastListener.onFailure(e.last, IOException("x"), e.response(code))
-            assertEquals(GatewayConnectionState.STOPPED to "auth_failed", e.rec.states.last())
-            e.sched.advance(120_000)
-            assertEquals(1, e.sockets.size)
+            assertEquals(GatewayConnectionState.DISCONNECTED, e.state)
+            assertEquals("Connecting… (attempt 1, last error: HTTP $code)", e.lastDetail())
+            e.sched.advance(1_000)
+            assertEquals(2, e.sockets.size)
         }
     }
 
     @Test
-    fun handshake503IsNotTerminalAndReconnectsWithBackoff() {
+    fun closeCode1001Reconnects() {
+        val e = Env()
+        e.conn.start()
+        e.open()
+        e.welcome()
+        e.lastListener.onClosing(e.last, 1001, "going away")
+        assertEquals(GatewayConnectionState.DISCONNECTED, e.state)
+        assertEquals("Connecting… (attempt 1, last error: close 1001)", e.lastDetail())
+        e.sched.advance(1_000)
+        assertEquals(2, e.sockets.size)
+    }
+
+    @Test
+    fun repeatedFailuresFollowBackoffForever() {
         val e = Env()
         e.conn.start()
         e.lastListener.onFailure(e.last, IOException("x"), e.response(503))
-        assertEquals(GatewayConnectionState.DISCONNECTED to "unavailable_or_auth", e.rec.states.last())
-        assertEquals(1, e.sockets.size)
-
-        // Repeated 503s follow 1, 2, 5, 10, 30, 30 s.
-        for (delay in listOf(1_000L, 2_000L, 5_000L, 10_000L, 30_000L, 30_000L)) {
+        for (delay in listOf(1_000L, 2_000L, 5_000L, 10_000L, 30_000L, 60_000L, 60_000L, 60_000L)) {
             val n = e.sockets.size
             e.sched.advance(delay - 1)
             assertEquals(n, e.sockets.size)
             e.sched.advance(1)
             assertEquals(n + 1, e.sockets.size)
             e.lastListener.onFailure(e.last, IOException("x"), e.response(503))
-            assertEquals(GatewayConnectionState.DISCONNECTED to "unavailable_or_auth", e.rec.states.last())
+            assertEquals(GatewayConnectionState.DISCONNECTED, e.state)
         }
+        assertEquals("Connecting… (attempt 9, last error: HTTP 503)", e.lastDetail())
+    }
+
+    @Test
+    fun welcomeResetsBackoffAndAttemptCount() {
+        val e = Env()
+        e.conn.start()
+        e.lastListener.onFailure(e.last, IOException("x"), e.response(403))
+        e.sched.advance(1_000)
+        e.lastListener.onFailure(e.last, IOException("x"), e.response(403))
+        e.sched.advance(2_000)
+        e.open()
+        e.welcome()
+        e.lastListener.onClosed(e.last, 1006, "gone")
+        assertEquals("Connecting… (attempt 1, last error: close 1006)", e.lastDetail())
+        val n = e.sockets.size
+        e.sched.advance(1_000) // back to the first step
+        assertEquals(n + 1, e.sockets.size)
+    }
+
+    @Test
+    fun jitterStaysWithinTwentyPercent() {
+        assertEquals(800L, GatewayBackoff(random = { 0.0 }).nextDelayMs())
+        assertEquals(1_000L, GatewayBackoff(random = { 0.5 }).nextDelayMs())
+        assertEquals(1_200L, GatewayBackoff(random = { 1.0 }).nextDelayMs())
+        val b = GatewayBackoff()
+        repeat(50) {
+            val d = b.nextDelayMs()
+            assertTrue(d in 800L..72_000L)
+        }
+    }
+
+    @Test
+    fun errorLabelsAreShortAndSafe() {
+        val l = GatewayControlConnection.Companion::errorLabel
+        assertEquals("HTTP 403", l(IOException("wss://secret/TOKEN"), 403))
+        assertEquals("DNS", l(java.net.UnknownHostException("secret-host"), 0))
+        assertEquals("TLS", l(javax.net.ssl.SSLException("secret"), 0))
+        assertEquals("timeout", l(java.net.SocketTimeoutException("secret"), 0))
+        assertEquals("network", l(IOException("secret"), 0))
+    }
+
+    @Test
+    fun noWelcomeIsReportedAsLastError() {
+        val e = Env()
+        e.conn.start()
+        e.open()
+        e.sched.advance(15_000)
+        assertEquals("Connecting… (attempt 1, last error: no welcome)", e.lastDetail())
+    }
+
+    @Test
+    fun outageSequenceRecoversToReady() {
+        val e = Env()
+        e.conn.start()
+        e.open()
+        e.welcome()
+        assertEquals(GatewayConnectionState.READY, e.state)
+
+        e.lastListener.onClosing(e.last, 1001, "going away") // runtime drained
+        for (delay in listOf(1_000L, 2_000L, 5_000L)) {
+            e.sched.advance(delay)
+            e.lastListener.onFailure(e.last, IOException("x"), e.response(403))
+        }
+        assertEquals("Connecting… (attempt 4, last error: HTTP 403)", e.lastDetail())
+        e.sched.advance(10_000)
+        assertEquals(5, e.sockets.size)
+        e.open()
+        e.welcome()
+        assertEquals(GatewayConnectionState.READY, e.state)
+        assertTrue(e.conn.send(Ping))
     }
 
     @Test
@@ -334,25 +419,27 @@ class GatewayControlConnectionTest {
     }
 
     @Test
-    fun protocolUnsupportedIsTerminalAndSurfaced() {
+    fun protocolUnsupportedIsSurfacedAndRetried() {
         val e = Env()
         e.conn.start()
         e.open()
         e.server(ServerError("protocol_unsupported", "nope"))
-        assertEquals(GatewayConnectionState.STOPPED, e.state)
-        assertEquals(listOf(ServerError("protocol_unsupported", "nope") to true), e.rec.errors)
-        e.sched.advance(120_000)
-        assertEquals(1, e.sockets.size)
+        assertEquals(GatewayConnectionState.DISCONNECTED, e.state)
+        assertEquals(listOf(ServerError("protocol_unsupported", "nope") to false), e.rec.errors)
+        assertEquals("Connecting… (attempt 1, last error: protocol_unsupported)", e.lastDetail())
+        e.sched.advance(1_000)
+        assertEquals(2, e.sockets.size)
     }
 
     @Test
-    fun welcomeWithOtherProtocolIsTreatedAsUnsupported() {
+    fun welcomeWithOtherProtocolIsRetried() {
         val e = Env()
         e.conn.start()
         e.open()
         e.welcome(protocol = 2)
-        assertEquals(GatewayConnectionState.STOPPED, e.state)
-        assertTrue(e.rec.errors.single().second)
+        assertEquals(GatewayConnectionState.DISCONNECTED, e.state)
+        e.sched.advance(1_000)
+        assertEquals(2, e.sockets.size)
     }
 
     @Test
@@ -379,7 +466,7 @@ class GatewayControlConnectionTest {
         val f = Env()
         f.conn.start()
         f.open()
-        f.server(ServerError("protocol_unsupported", null))
+        f.lastListener.onClosing(f.last, 4401, "bad token")
         f.conn.stop()
         f.conn.stop()
         assertEquals(GatewayConnectionState.STOPPED, f.state)
