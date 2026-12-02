@@ -53,7 +53,7 @@ class CallOrchestrator(
     )
     private val playbackContentSource = buildExecutionMode.playbackContentSource
     private var activeDiallerPlan: DiallerActiveRtpPlan = DiallerActiveRtpPlan.StartNormalSipBridge
-    private var activeAudioSetupPolicy: CallAudioSetupPolicy = CallAudioSetupPolicy.Normal
+    @Volatile private var activeAudioSetupPolicy: CallAudioSetupPolicy = CallAudioSetupPolicy.Normal
     private var activeRtpSession: RtpSession? = null
     @Volatile private var activeCallRef: String? = null
     private var activeGsmCall: Call? = null
@@ -97,6 +97,7 @@ class CallOrchestrator(
 
     fun start() {
         callControl.listener = this
+        GsmCallManager.inboundAudioSetupPolicy = buildExecutionMode.audioSetupPolicy
         GsmCallManager.listener = this
         Log.i(TAG, "CallOrchestrator started")
     }
@@ -105,6 +106,7 @@ class CallOrchestrator(
         tearDown("Orchestrator stopped")
         callControl.listener = null
         GsmCallManager.listener = null
+        GsmCallManager.inboundAudioSetupPolicy = CallAudioSetupPolicy.Normal
     }
 
     /** Initiate an outgoing GSM call from the dialler, then bridge to SIP */
@@ -253,6 +255,8 @@ class CallOrchestrator(
         activeCallRef = newCallRef()
         bridgeState = BridgeState.GSM_RINGING
         activeGsmCall = call
+        // Same policy as the server-initiated path: used by answerCall and by startRtp.
+        activeAudioSetupPolicy = buildExecutionMode.audioSetupPolicy
         listener?.onStateChanged(bridgeState, "GSM call from $number")
 
         // Don't answer GSM yet — place SIP call to Asterisk first.
@@ -468,7 +472,7 @@ class CallOrchestrator(
                 pendingMediaRef = callRef
 
                 Log.i(TAG, "SIP answered (codec=$codecName) — answering GSM call now")
-                activeGsmCall?.let { GsmCallManager.answerCall(it) }
+                activeGsmCall?.let { GsmCallManager.answerCall(it, activeAudioSetupPolicy) }
                     ?: Log.e(TAG, "SIP answered but no active GSM call to answer!")
             }
         } else if (bridgeState == BridgeState.GSM_ANSWERED) {

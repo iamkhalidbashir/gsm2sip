@@ -3,7 +3,7 @@ package com.callagent.gateway.rtp
 import android.util.Log
 import com.callagent.gateway.phonegateway.UlawCodec
 import com.callagent.gateway.phonegateway.GatewayHttp
-import okhttp3.Request
+import com.callagent.gateway.phonegateway.MediaConnectTiming
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -15,6 +15,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -57,7 +58,8 @@ class WsMediaTransport(
     private val format: WsAudioFormat,
     private val onClosed: (reason: String) -> Unit,
     private val openTimeoutMs: Long = OPEN_TIMEOUT_MS,
-    private val socketFactory: (url: String, listener: WebSocketListener) -> WebSocket = defaultFactory(),
+    /** Null: the real media client, with connect-phase timing (see [MediaConnectTiming]). */
+    private val socketFactory: ((url: String, listener: WebSocketListener) -> WebSocket)? = null,
     /** Monotonic ms clock for buffering and pacing. */
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
     /** Wall clock: [lastReceivedTimeMs] is compared with System.currentTimeMillis() by RtpSession. */
@@ -66,6 +68,14 @@ class WsMediaTransport(
     private val callbackExecutor: Executor = CALLBACKS,
     private val sleeper: (Long) -> Unit = { Thread.sleep(it) },
     private val log: (String) -> Unit = { Log.i(TAG, it) },
+    /** Runs a task after a delay (ms); used to cancel a socket whose close is not acknowledged. */
+    private val schedule: (Long, () -> Unit) -> Unit = { ms, task ->
+        try {
+            SCHEDULER.schedule(task, ms, TimeUnit.MILLISECONDS)
+        } catch (_: RejectedExecutionException) {
+        }
+    },
+    private val dispatcherStats: () -> String = GatewayHttp::dispatcherStats,
 ) : MediaTransport {
 
     override val captureSampleRate: Int = SAMPLE_RATE
@@ -111,6 +121,8 @@ class WsMediaTransport(
     private val openLatch = CountDownLatch(1)
     private val closedFired = AtomicBoolean(false)
     @Volatile private var stopping = false
+    /** The socket reported closed or failed (OkHttp released it). */
+    @Volatile private var socketDone = false
 
     override fun start(): Boolean {
         startErrorValue = null
@@ -150,8 +162,11 @@ class WsMediaTransport(
         connectStartMs = clock()
         lastLevelsLogMs = connectStartMs
         log("media: connecting to host ${hostForLog()} (format=${format.wire})")
+        log("media: ${dispatcherStats()}")
+        val timing = MediaConnectTiming(clock)
         try {
-            socket = socketFactory(mediaUrl, listener)
+            socket = socketFactory?.invoke(mediaUrl, listener)
+                ?: GatewayHttp.newMediaWebSocket(mediaUrl, listener, timing)
         } catch (e: Exception) {
             fail("media_open_failed")
             return false
@@ -166,8 +181,10 @@ class WsMediaTransport(
             Thread.currentThread().interrupt()
             false
         }
+        if (socketFactory == null) log(timing.summary(hostForLog()))
         if (!ok) {
             log("media: no handshake response after ${sinceConnectMs()} ms (timeout)")
+            log("media: ${dispatcherStats()}")
             socket?.cancel()
             fail("media_open_failed")
             return false
@@ -179,8 +196,18 @@ class WsMediaTransport(
     override fun stop() {
         stopping = true
         openLatch.countDown()
-        socket?.close(1000, "call ended")
+        val ws = socket
         socket = null
+        if (ws != null) {
+            ws.close(1000, "call ended")
+            // OkHttp waits up to 60 s for the peer's close, holding a dispatcher slot meanwhile.
+            schedule(STOP_CANCEL_AFTER_MS) {
+                if (!socketDone) {
+                    log("media: close not acknowledged after $STOP_CANCEL_AFTER_MS ms, cancelling")
+                    ws.cancel()
+                }
+            }
+        }
         synchronized(lock) {
             queue.clear()
             lock.notifyAll()
@@ -303,6 +330,7 @@ class WsMediaTransport(
     }
 
     internal fun handleClosed(code: Int) {
+        socketDone = true
         if (!opened && !closedFired.get() && !stopping) {
             log("media: closed before open after ${sinceConnectMs()} ms, code $code")
         }
@@ -311,6 +339,7 @@ class WsMediaTransport(
     }
 
     internal fun handleFailure(t: Throwable, httpCode: Int? = null) {
+        socketDone = true
         if (!closedFired.get() && !stopping) {
             log("media: failure after ${sinceConnectMs()} ms: ${t.javaClass.simpleName} (HTTP ${httpCode ?: "none"})")
         }
@@ -390,6 +419,8 @@ class WsMediaTransport(
         /** Max wait for the media WebSocket upgrade; SayHi can be slow to accept (live: >5 s). */
         const val OPEN_TIMEOUT_MS = 15_000L
         const val LEVELS_LOG_INTERVAL_MS = 5_000L
+        /** After a local close(1000), cancel the socket if the peer has not closed by then. */
+        const val STOP_CANCEL_AFTER_MS = 2_000L
 
         /** RMS of PCM16 little-endian samples. */
         internal fun pcmRms(pcm: ByteArray): Int {
@@ -418,13 +449,14 @@ class WsMediaTransport(
             Thread(r, "ws-media-callback").apply { isDaemon = true }
         }
 
+        private val SCHEDULER: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "ws-media-close").apply { isDaemon = true }
+        }
+
         internal fun silenceFrame(format: WsAudioFormat): ByteArray = when (format) {
             WsAudioFormat.PCM16 -> ByteArray(format.frameBytes)
             WsAudioFormat.ULAW -> ByteArray(format.frameBytes) { 0xFF.toByte() }
         }
-
-        private fun defaultFactory(): (String, WebSocketListener) -> WebSocket =
-            { url, l -> GatewayHttp.mediaClient.newWebSocket(Request.Builder().url(url).build(), l) }
     }
 }
 

@@ -601,6 +601,10 @@ class RtpSession(
     // Diagnostic counters: track how frames are classified for stats logging
     @Volatile private var echoGatedFrames = 0L
     @Volatile private var noiseGatedFrames = 0L
+    // Direct-capture diagnostics: gated frames whose raw samples were all zero vs quiet non-zero,
+    // and quiet frames forwarded by the hangover (speech tails between syllables).
+    @Volatile private var rawZeroFrames = 0L
+    @Volatile private var hangoverFrames = 0L
     @Volatile private var forwardedFrames = 0L
     @Volatile private var doubleTalkFrames = 0L  // caller spoke during agent playback
 
@@ -739,11 +743,26 @@ class RtpSession(
         listener?.onRtpStats("Capture: source=$audioSourceName rate=$captureRate gain=${captureGain}x profile=${profile.name}")
         val frameBytes = config.rate / 50 * config.channels * 2
         val pacer = RtpFramePacer()
+        var gateHangoverLeft = 0
         try {
             while (running.get()) {
                 val captured = capture.readFrame(frameBytes) { running.get() } ?: break
                 val pcm = captured
                 rawCaptureRms = pcmRms(pcm)
+                if (rawCaptureRms == 0) rawZeroFrames++
+                if (rawCaptureRms >= noiseGateThreshold) {
+                    gateHangoverLeft = NOISE_GATE_HANGOVER_FRAMES
+                } else if (gateHangoverLeft > 0) {
+                    // Hangover: keep quiet frames right after speech so syllable gaps aren't cut.
+                    gateHangoverLeft--
+                    hangoverFrames++
+                    applyCaptureGain(pcm)
+                    captureRms = pcmRms(pcm)
+                    forwardedFrames++
+                    pacer.awaitNextFrame()
+                    sendCapturedPcm(pcm)
+                    continue
+                }
                 if (rawCaptureRms < noiseGateThreshold) {
                     java.util.Arrays.fill(pcm, 0.toByte())
                     captureRms = 0
@@ -962,7 +981,7 @@ class RtpSession(
                 val stats = "tx=$txPacketCount rx=$rxPacketCount play=$playbackFrames " +
                         "capRMS=$captureRms rawCapRMS=$rawCaptureRms playRMS=$playbackRms src=$audioSourceName " +
                         "rate=${captureRate}/${playbackRate} jbuf=${transport.playbackQueueSize} " +
-                        "gates:echo=$echoGatedFrames noise=$noiseGatedFrames fwd=$forwardedFrames dt=$doubleTalkFrames echoG=${"%.2f".format(echoGainRatio)}" +
+                        "gates:echo=$echoGatedFrames noise=$noiseGatedFrames rawZero=$rawZeroFrames hang=$hangoverFrames fwd=$forwardedFrames dt=$doubleTalkFrames echoG=${"%.2f".format(echoGainRatio)}" +
                         "$cpuInfo$volInfo" + extraInfo
                 Log.i(TAG, "RTP: $stats")
                 listener?.onRtpStats(stats)
@@ -1702,6 +1721,8 @@ class RtpSession(
     }
 
     companion object {
+        /** 300 ms of quiet frames forwarded after speech before the noise gate closes. */
+        const val NOISE_GATE_HANGOVER_FRAMES = 15
         private const val TAG = "RtpSession"
         private const val TELEPHONY_TX_DEVICE_TYPE = 18
     }

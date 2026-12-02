@@ -42,6 +42,10 @@ object GsmCallManager {
     private var mixerSnapshot: List<MixerControlState> = emptyList()
     private var mixerRestorePending = false
     private var activeAudioSetupPolicy: CallAudioSetupPolicy = CallAudioSetupPolicy.Normal
+
+    /** Policy for incoming GSM calls; set by the orchestrator from the build execution mode
+     *  so the ringing-time pre-call step already follows it (as makeCall does for outbound). */
+    @Volatile var inboundAudioSetupPolicy: CallAudioSetupPolicy = CallAudioSetupPolicy.Normal
     private var receiverIsolationVolumeLifecycle: ReceiverIsolationVolumeLifecycle? = null
     private var receiverIsolationVolumeWasRestored = false
 
@@ -78,6 +82,7 @@ object GsmCallManager {
         when (call.state) {
             Call.STATE_RINGING -> {
                 Log.i(TAG, "Incoming GSM call from $number")
+                adoptInboundAudioSetupPolicyIfIdle()
                 if (!preparePreCallAudio(service)) {
                     appLog("Incoming call rejected: pre-call audio isolation failed")
                     call.reject(false, "")
@@ -126,6 +131,7 @@ object GsmCallManager {
                 val number = call.details?.handle?.schemeSpecificPart ?: "unknown"
                 Log.i(TAG, "GSM call ringing: $number (via state change)")
                 val service = inCallService
+                adoptInboundAudioSetupPolicyIfIdle()
                 if (service == null || !preparePreCallAudio(service)) {
                     appLog("Incoming call rejected: pre-call audio isolation failed")
                     call.reject(false, "")
@@ -152,12 +158,24 @@ object GsmCallManager {
 
     // ── Call control ────────────────────────────────────
 
+    /** An idle manager always holds Normal; never switch the policy of a call already in progress. */
+    private fun adoptInboundAudioSetupPolicyIfIdle() {
+        if (activeAudioSetupPolicy === CallAudioSetupPolicy.Normal) {
+            activeAudioSetupPolicy = inboundAudioSetupPolicy
+        }
+    }
+
     /** Answer a ringing GSM call */
-    fun answerCall(call: Call? = activeCall) {
+    fun answerCall(
+        call: Call? = activeCall,
+        audioSetupPolicy: CallAudioSetupPolicy = CallAudioSetupPolicy.Normal,
+    ) {
         call?.let {
+            activeAudioSetupPolicy = audioSetupPolicy
             val service = inCallService
             if (service == null || !preparePreCallAudio(service)) {
                 appLog("Answer aborted: pre-call audio isolation failed")
+                activeAudioSetupPolicy = CallAudioSetupPolicy.Normal
                 return
             }
             Log.i(TAG, "Answering GSM call")

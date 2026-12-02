@@ -66,7 +66,7 @@ internal object QualcommMultiMedia9Profile {
         mixerDiagGrep =
             "tinymix 2>&1 | grep -iE '(MultiMedia9|Incall_Music|VoiceMMode1_Tx|PROXY_TX|AFE_PCM|TX_AIF1_CAP|ADC[12]_MIXER|Voice Tx Mute|PRI_MI2S_RX_Voice|SPK Active)'",
         musicVolPercent = 100,
-        captureGain = 5,
+        captureGain = 1,
         playbackGain = 1,
         noiseGateThreshold = 50,
         echoGateThreshold = 300,

@@ -40,6 +40,7 @@ class WsMediaTransportTest {
         var url: String? = null
         val logs = mutableListOf<String>()
         var onConnect: () -> Unit = {}
+        val scheduled = mutableListOf<Pair<Long, () -> Unit>>()
         val transport = WsMediaTransport(
             mediaUrl = "wss://example.invalid/opaque/TOKEN",
             format = format,
@@ -51,6 +52,8 @@ class WsMediaTransportTest {
             callbackExecutor = java.util.concurrent.Executor { it.run() },
             sleeper = { now += it },
             log = { logs += it },
+            schedule = { ms, task -> scheduled += ms to task },
+            dispatcherStats = { "dispatcher control running=1 queued=0 | media running=0 queued=0" },
         )
 
         /** start + beginMedia with the socket opening immediately (open signalled before await). */
@@ -351,6 +354,39 @@ class WsMediaTransportTest {
         h.open()
         h.transport.handleBinary(ByteArray(100))
         assertEquals("format=pcm16 chunk=100", h.transport.firstRxInfo)
+    }
+
+    @Test
+    fun stopCancelsSocketWhosePeerDoesNotAcknowledgeTheClose() {
+        val h = Harness(WsAudioFormat.PCM16)
+        h.open()
+        h.transport.stop()
+        assertEquals(1000, h.socket.closedWith)
+        assertFalse(h.socket.cancelled)
+        val (delay, task) = h.scheduled.single()
+        assertEquals(WsMediaTransport.STOP_CANCEL_AFTER_MS, delay)
+        task()
+        assertTrue(h.socket.cancelled)
+    }
+
+    @Test
+    fun stopDoesNotCancelSocketThatClosedInTime() {
+        val h = Harness(WsAudioFormat.PCM16)
+        h.open()
+        h.transport.stop()
+        h.transport.handleClosed(1000)
+        h.scheduled.single().second()
+        assertFalse(h.socket.cancelled)
+    }
+
+    @Test
+    fun dispatcherCountsAreLoggedAtConnectAndOnTimeout() {
+        val h = Harness(WsAudioFormat.PCM16)
+        h.onConnect = { h.now += 15_000 }
+        h.transport.start()
+        assertFalse(h.transport.beginMedia { true })
+        val stats = "media: dispatcher control running=1 queued=0 | media running=0 queued=0"
+        assertEquals(2, h.logs.count { it == stats })
     }
 
     @Test

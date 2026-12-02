@@ -19,7 +19,7 @@ class DeviceProfileSelectorTest {
         assertTrue(profile.synchronousMixerSetup)
         assertTrue(profile.voiceDownlinkWorks)
         assertEquals(100, profile.musicVolPercent)
-        assertEquals(5, profile.captureGain)
+        assertEquals(1, profile.captureGain)
         assertEquals(1, profile.playbackGain)
         assertEquals(50, profile.noiseGateThreshold)
         assertTrue(profile.mixerSetupCmd.contains("MultiMedia9 Mixer VOC_REC_DL"))

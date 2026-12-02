@@ -2,6 +2,7 @@ package com.callagent.gateway.bridge
 
 import com.callagent.gateway.gsm.CallAudioSetupPolicy
 import com.callagent.gateway.rtp.PlaybackContentSource
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -107,6 +108,27 @@ class SipWave2ExecutionModeTest {
         assertTrue(mode.audioSetupPolicy is CallAudioSetupPolicy.Wave2SipCapture)
         assertTrue(mode.audioSetupPolicy.actions.runDelayedPhysicalMicIsolation)
         assertTrue(mode.audioSetupPolicy.actions.runLocalReceiverIsolation)
+    }
+
+    @Test
+    fun inboundGsmCallsUseTheServerInitiatedWave2MicIsolationPolicy() {
+        // Given: the build-level mode CallOrchestrator also applies to inbound GSM calls.
+        val mode = DiallerExecutionMode.select(
+            isDebug = true,
+            wave1LocalToneEnabled = false,
+            wave2SipAudioEnabled = true,
+            wave2MicIsolationEnabled = true,
+            diallerInitiated = false,
+        )
+
+        // Then: inbound answer and RTP get the proven Wave2 capture route, not Normal.
+        assertEquals(
+            CallAudioSetupPolicy.Wave2SipCapture(physicalMicIsolationEnabled = true),
+            mode.audioSetupPolicy,
+        )
+        assertFalse(mode.audioSetupPolicy.actions.runPreCallMixer)
+        assertFalse(mode.audioSetupPolicy.actions.runActiveMixer)
+        assertTrue(mode.audioSetupPolicy.actions.runDelayedPhysicalMicIsolation)
     }
 
     @Test
